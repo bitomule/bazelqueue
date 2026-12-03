@@ -136,7 +136,7 @@ needed for an agent to read it at the moment it would start polling.
 
 Failed targets and test logs come from Bazel's Build Event Protocol, which
 bazelqueue requests for managed `build`, `test`, `run` and `coverage` calls.
-Where it cannot (unsupported Bazel versions, `tools/bazel` wrappers, a bazelrc
+Where it cannot (unsupported Bazel versions, a bazelrc
 that sets its own `--build_event_json_file`), the summary still has the exit
 code and timings and says `failed=unreported`.
 
@@ -282,7 +282,7 @@ produces 2 CPU / 2730 MiB and can share even with `max_builds = 1`.
 There is currently no per-invocation flag to request exactly 1 CPU / 1536 MiB.
 Lowering `cpu_capacity` and `memory_capacity_mib` lowers the whole queue's
 budget, not just one call. Do not use another state directory or a direct
-backend invocation to bypass accounting. Unsupported versions, wrappers and
+backend invocation to bypass accounting. Unsupported versions and
 opaque resource overrides retain exclusive compatibility admission; neither
 `--jobs=1` nor `max_builds = 2` makes those calls share.
 
@@ -405,13 +405,13 @@ checks free disk space.
 |---|---|
 | Distribution | macOS **Apple Silicon**, via Homebrew. |
 | Managed resource policy and native recovery | Validated on **Bazel 8.4.2 and 9.2.0**. |
-| Unsupported versions, opaque wrappers and complex overrides | Original arguments under exclusive compatibility admission. |
+| Unsupported versions and complex overrides | Original arguments under exclusive compatibility admission. |
 | `bazel run --script_path` / `--norun` | Preserve native behavior. |
 | Process scope | Calls through the activated PATH or explicit `exec`, for the same user. |
 
 Absolute calls to unmanaged binaries and other users' processes bypass PATH
 interception. The queue stores metadata, **not full argv, environment,
-credentials or build output**. Existing project wrappers are preserved; managed
+credentials or build output**. Existing project wrappers (`tools/bazel`) are preserved and do not make a call opaque: the preflight probe still has to confirm a supported server, otherwise the call falls back to exclusive admission. Managed
 nested calls are rejected to avoid waiting behind their own parent.
 
 ## Tested against actual process failures

@@ -169,12 +169,10 @@ pub fn inspect(args: Vec<OsString>, cwd: &Path, config: &Config) -> Invocation {
             }
             false
         });
-    let wrapper = crate::config::workspace(cwd).join("tools/bazel").exists();
     let managed = config.managed
         && supported
         && !opaque
         && !resource_opaque
-        && !wrapper
         && matches!(
             command.as_deref(),
             Some("build" | "test" | "run" | "coverage")
@@ -673,6 +671,24 @@ mod tests {
             );
             assert!(!invocation.run, "{own} keeps native behavior");
         }
+    }
+    #[test]
+    fn a_project_wrapper_does_not_make_a_supported_invocation_opaque() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(".bazelversion"), "8.4.2").unwrap();
+        std::fs::create_dir(root.path().join("tools")).unwrap();
+        std::fs::write(
+            root.path().join("tools/bazel"),
+            "#!/bin/sh\nexec \"$BAZEL_REAL\" \"$@\"\n",
+        )
+        .unwrap();
+        let args = ["test", "//crates/system:system_test"]
+            .map(OsString::from)
+            .to_vec();
+        let wrapped = inspect(args.clone(), root.path(), &Config::default());
+        assert!(wrapped.managed);
+        std::fs::write(root.path().join(".bazelversion"), "7.0.0").unwrap();
+        assert!(!inspect(args, root.path(), &Config::default()).managed);
     }
     fn policy(args: &[&str], budget: &Budget) -> String {
         let invocation = Invocation {
