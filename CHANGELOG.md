@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.18](https://github.com/bitomule/bazelqueue/compare/v0.1.17...v0.1.18) - 2026-12-03
+
+### Fixed
+
+- a tools/bazel wrapper no longer forces exclusive 9-CPU admission ([#57](https://github.com/bitomule/bazelqueue/pull/57))
+
 ## [0.1.17](https://github.com/bitomule/bazelqueue/compare/v0.1.16...v0.1.17) - 2026-11-23
 
 ### Added
