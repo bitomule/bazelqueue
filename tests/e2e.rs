@@ -1923,6 +1923,20 @@ fn native_up_to_date_build_skips_a_full_queue_and_an_edited_one_waits() {
         "{stderr}"
     );
 
+    let workspace = harness
+        .root
+        .path()
+        .join("workspace")
+        .canonicalize()
+        .unwrap();
+    let mut args = native_args(&harness, "build");
+    args.push("//:hello".into());
+    let invocation =
+        bazelqueue::bazel::inspect(args, &workspace, &Config::load(&harness.paths).unwrap());
+    let key = bazelqueue::estimate::key(&invocation, &workspace);
+    for wall in [300.0, 300.0] {
+        bazelqueue::estimate::record_wall(&harness.paths.root, &key, wall).unwrap();
+    }
     fs::write(
         harness.root.path().join("workspace/BUILD.bazel"),
         "genrule(name=\"hello\",outs=[\"hello.txt\"],cmd=\"echo edited > $@\")\n",
