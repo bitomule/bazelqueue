@@ -119,6 +119,10 @@ pub struct Request {
     /// The guardian can ask Bazel whether this build or test is already up to date.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast_lane: bool,
+    /// The same invocation's latest runs finished in seconds, so it runs in a
+    /// fast-lane slot without a separate up-to-date check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub predicted_cheap: bool,
     #[serde(default)]
     pub priority: Priority,
 }

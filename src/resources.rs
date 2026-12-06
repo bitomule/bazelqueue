@@ -15,6 +15,40 @@ pub fn refresh_resident(
     }
 }
 
+/// Whose memory is already out of the free memory a job would take: its own
+/// child and server, or, for a fast-lane request not yet prepared, the live
+/// server of the last build in its workspace, which the check will reuse.
+pub fn resident_owners(
+    jobs: &[crate::protocol::Job],
+    job: &crate::protocol::Job,
+) -> Option<Vec<crate::platform::Identity>> {
+    let awaiting_check = job.request.fast_lane && !job.request.prepared && job.server.is_none();
+    if !(job.holds_metered_capacity()
+        || (job.state == "queued" && (job.server.is_some() || awaiting_check)))
+    {
+        return None;
+    }
+    let mut owners: Vec<_> = job
+        .child
+        .iter()
+        .cloned()
+        .chain(job.server.iter().map(|server| server.identity.clone()))
+        .collect();
+    if awaiting_check {
+        owners.extend(
+            jobs.iter()
+                .filter(|other| {
+                    other.sequence < job.sequence
+                        && other.request.workspace == job.request.workspace
+                })
+                .filter_map(|other| other.server.as_ref().map(|server| (other.sequence, server)))
+                .max_by_key(|(sequence, _)| *sequence)
+                .map(|(_, server)| server.identity.clone()),
+        );
+    }
+    Some(owners)
+}
+
 pub fn promised_growth(
     jobs: &[crate::protocol::Job],
     resident: &std::collections::HashMap<String, u64>,
@@ -332,6 +366,68 @@ impl LaneMemory {
 mod tests {
     use super::*;
     const PLENTY: u64 = 1 << 20;
+    fn identity(pid: u32) -> crate::platform::Identity {
+        crate::platform::Identity {
+            pid,
+            birth: "test".into(),
+        }
+    }
+    fn workspace_job(sequence: u64, workspace: &str, server: Option<u32>) -> crate::protocol::Job {
+        crate::protocol::Job {
+            sequence,
+            request: crate::protocol::Request {
+                id: sequence.to_string(),
+                owner: identity(1),
+                lane: workspace.into(),
+                command: "test".into(),
+                budget: crate::protocol::Budget {
+                    cpu: 1,
+                    memory_mib: 512,
+                    exclusive: false,
+                    estimate: None,
+                },
+                prepared: false,
+                workspace: workspace.into(),
+                fast_lane: true,
+                predicted_cheap: false,
+                priority: Default::default(),
+            },
+            state: "finished".into(),
+            child: None,
+            server: server.map(|pid| crate::protocol::NativeServer {
+                identity: identity(pid),
+                output_base: workspace.into(),
+                workspace: workspace.into(),
+                version: "9.2.0".into(),
+            }),
+            code: Some(0),
+            cancel: false,
+            reason: None,
+            retiring_server: None,
+            fast: Default::default(),
+            passed: 0,
+            progress: None,
+            stall: None,
+            queued_at_ms: None,
+            wait: None,
+        }
+    }
+    #[test]
+    fn a_fast_lane_request_is_measured_with_the_last_server_of_its_workspace() {
+        let mut candidate = workspace_job(4, "w", None);
+        candidate.state = "queued".into();
+        let jobs = vec![
+            workspace_job(1, "w", Some(10)),
+            workspace_job(2, "w", Some(20)),
+            workspace_job(3, "x", Some(30)),
+            candidate.clone(),
+        ];
+        assert_eq!(resident_owners(&jobs, &candidate), Some(vec![identity(20)]));
+        assert_eq!(resident_owners(&jobs, &jobs[0]), None);
+        let mut ordinary = candidate;
+        ordinary.request.fast_lane = false;
+        assert_eq!(resident_owners(&jobs, &ordinary), None);
+    }
     fn sample(at_ms: u64, pressure: u32, counter: u64) -> Sample {
         Sample {
             at_ms,

@@ -248,7 +248,7 @@ A queued managed build or test may be checked once in a fast-lane slot before
 its turn: at most `fast_lane_slots` at a time, each reserving the worker count in
 CPUs (so Bazel's persistent worker pool keeps its size) and 1536 MiB of real
 headroom, outside the build capacity. A slot is never granted while admission is
-held, draining or legacy work drains, while the workspace's lane is busy
+held (memory pressure, swapping or low disk), draining or legacy work drains, while the workspace's lane is busy
 or earlier work waits in it, or before a build or test of that workspace has
 finished successfully. The coordinator sends the slot's budget with the check. In the
 slot the guardian runs the hooks and the info probe, then the caller's invocation
@@ -258,6 +258,16 @@ admission is not held and legacy discovery answers with no legacy work: the requ
 and does not record an estimate. Anything else returns it, prepared and with its own budget, to its
 original queue position; a busy server returns it unprepared. Fast-lane state is
 an optional job field, so older journals and coordinators keep the ordinary path.
+CPU overload alone keeps the lane open: a check or a cached run is bounded by the
+slot's few CPUs, whereas overload halves only new builds. The slot's fresh memory is
+its budget minus the live Bazel server of the workspace's last build, measured with
+the other resident memory and already out of free memory; an unmeasured server
+counts nothing. `estimates.json` also keeps the wall time of the last three runs of
+each exact key, written for every run including those in the fast lane. When the
+last two finished within 20 seconds the request is `predicted_cheap`: the guardian
+answers the check as up to date without running it, so the run starts in its slot at once.
+A prediction that proves wrong costs nothing beyond the slot's budget, and its wall
+time ends the prediction.
 Preflight hooks run inside the request's own reservation, one invocation at a
 time under a host-wide hook lock. Existing project wrappers
 are preserved; managed nested requests are rejected instead of deadlocking behind

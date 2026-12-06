@@ -196,3 +196,47 @@ earlier, 30 % passed; later, 13 %. Runs after a passing check took a median of
 14 s (p75 79 s, p90 223 s) because of uncached tests. At the median queue wait of
 863 s, the 139 passing `musts run` amount to about 33 hours of agent waiting in
 two weeks; about 88 % of checks fail, each costing 3–14 s in its slot.
+
+## Cheap runs behind the queue, 6 December 2026
+
+Host: M3 Pro, 18 GiB RAM, v0.1.18, `max_builds = 2`, `fast_lane_slots = 2`. From the
+run summaries and queue records of the last 24 hours: 1,704 `bazel test` runs, 1,541 of one
+target, median run 1.5 s, median queue wait 20.9 s, p90 343 s, 54.6 hours waited against 15.9 hours
+run. About 70 % were registered while another test of the same workspace was still pending.
+
+Of the 330 runs that asked for the fast lane, by what the check decided:
+
+| Outcome | Runs | Median wait | p90 | Total |
+|---|---|---|---|---|
+| Admitted (up to date) | 190 | 12 s | 123 s | 2.3 h |
+| Declined (something would execute; median run 14 s) | ~104 | 64 s | 590 s | 5.8 h |
+| Never checked | ~55 | 47-176 s | 409 s | 2.4 h |
+
+| Finding | Evidence |
+|---|---|
+| The lane closed under CPU overload | `fast_lane` returned nothing unless pressure was normal, and overload (load per CPU above 4) halves only new builds; the live queue read "CPU overload" |
+| Memory headroom decided most waits | Available memory 2,106 MiB less the 1,024 MiB safety left about 1,082 MiB; a check reserved 1,536 MiB even where the workspace's server was already resident. "Waiting for memory" was the last wait of about 90 % of these runs |
+| Declined runs paid twice | A check of a few seconds, then the whole queue behind builds for a run of 14 s |
+
+Merging queued `test` requests of one workspace was left out: flags must match and
+each caller needs its own result, while admission alone moved the median far below
+the target.
+
+Replay, `cargo test --release --test replay -- --ignored --nocapture` with
+`BAZELQUEUE_REPLAY_RUNS` pointing at a `runs` directory. It feeds every `build` and `test` of the
+last day (1,706 tests when run), with its recorded registration time and run time, through the real
+scheduler on virtual time (9 CPUs, 11,264 MiB, headroom 1,082 MiB, a 1.5 s check, 20 s as the
+limit of a cheap run). Pressure was not recorded, so the share of each ten minutes spent overloaded is
+the one fitted parameter. At 70 % the old rules give a median of 14.8 s, p90 385 s and 56.9 h of
+waiting for all tests, against the measured 20.9 s, 343 s and 54.6 h.
+
+| Overloaded share | Rules | Median wait, cheap runs | p90 | Total, all tests |
+|---|---|---|---|---|
+| 70 % | before | 11.0 s | 383 s | 56.9 h |
+| 70 % | after | 0.0 s | 76 s | 21.8 h |
+| 100 % | before | 246 s | 1,157 s | 217.8 h |
+| 100 % | after | 0.0 s | 319 s | 55.4 h |
+
+Cheap runs are those that ran 20 s or less. The replay leaves out hook and probe time, about 1 s of a
+real fast-lane start, and models a workspace server as 1,200 MiB. Runs that really compile still
+wait behind builds.

@@ -1528,6 +1528,10 @@ fn an_up_to_date_build_starts_at_once_while_the_queue_is_full() {
     );
 
     fs::write(fresh.join("check"), "1").unwrap();
+    let key = estimate_key(&harness, "fresh");
+    for wall in [300.0, 300.0] {
+        bazelqueue::estimate::record_wall(&harness.paths.root, &key, wall).unwrap();
+    }
     let mut stale = emulated_bazel(&harness, "fresh", &["build", "//:x"])
         .spawn()
         .unwrap();
@@ -1563,6 +1567,80 @@ fn an_up_to_date_build_starts_at_once_while_the_queue_is_full() {
         ["run", "check", "run", "check", "run", "run"],
         "no fast lane slots means no check"
     );
+}
+
+fn estimate_key(harness: &Harness, name: &str) -> String {
+    let config = Config::load(&harness.paths).unwrap();
+    let workspace = harness.root.path().join(name).canonicalize().unwrap();
+    let invocation = bazelqueue::bazel::inspect(
+        ["build", "//:x"].map(std::ffi::OsString::from).into(),
+        &workspace,
+        &config,
+    );
+    bazelqueue::estimate::key(&invocation, &workspace)
+}
+
+#[test]
+fn a_target_that_finished_in_seconds_before_runs_in_the_fast_lane_without_a_check() {
+    let mut harness = Harness::new(1);
+    fs::write(
+        harness.paths.root.join("resources.json"),
+        r#"{"pressure":1,"total_mib":65536,"available_mib":32768,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":0,"disk_free_mib":1048576}"#,
+    )
+    .unwrap();
+    let busy = emulated_workspace(&harness, "busy");
+    let fresh = emulated_workspace(&harness, "fresh");
+    fs::write(fresh.join("check"), "1").unwrap();
+    finished_ok(&mut emulated_bazel(&harness, "fresh", &["build", "//:x"]));
+
+    let key = estimate_key(&harness, "fresh");
+    for wall in [1.0, 2.0] {
+        bazelqueue::estimate::record_wall(&harness.paths.root, &key, wall).unwrap();
+    }
+
+    let holder = UnixListener::bind(harness.sockets.path().join("busy.sock")).unwrap();
+    fs::write(
+        busy.join("hold"),
+        holder
+            .local_addr()
+            .unwrap()
+            .as_pathname()
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+    .unwrap();
+    let child = emulated_bazel(&harness, "busy", &["build", "//:x"])
+        .spawn()
+        .unwrap();
+    harness.children.push(child);
+    let mut running = Harness::accepted(&holder);
+
+    let fast = emulated_bazel(&harness, "fresh", &["build", "//:x"])
+        .spawn()
+        .unwrap();
+    let snapshot = harness.wait(|s| {
+        s.jobs.iter().any(|job| {
+            job.fast == bazelqueue::protocol::FastLane::Admitted
+                && job.state == "finished"
+                && job.code == Some(0)
+        })
+    });
+    assert!(
+        snapshot
+            .jobs
+            .iter()
+            .any(|job| job.state == "running" && job.request.workspace.ends_with("busy")),
+        "the build holding the queue was still running"
+    );
+    let output = fast.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        emulated_log(&fresh),
+        ["run", "run"],
+        "a stale answer was never asked for"
+    );
+    running.write_all(b"F").unwrap();
 }
 
 /// A `bazel run` of a long program, in a queue with a single slot: builds, the
@@ -1845,6 +1923,20 @@ fn native_up_to_date_build_skips_a_full_queue_and_an_edited_one_waits() {
         "{stderr}"
     );
 
+    let workspace = harness
+        .root
+        .path()
+        .join("workspace")
+        .canonicalize()
+        .unwrap();
+    let mut args = native_args(&harness, "build");
+    args.push("//:hello".into());
+    let invocation =
+        bazelqueue::bazel::inspect(args, &workspace, &Config::load(&harness.paths).unwrap());
+    let key = bazelqueue::estimate::key(&invocation, &workspace);
+    for wall in [300.0, 300.0] {
+        bazelqueue::estimate::record_wall(&harness.paths.root, &key, wall).unwrap();
+    }
     fs::write(
         harness.root.path().join("workspace/BUILD.bazel"),
         "genrule(name=\"hello\",outs=[\"hello.txt\"],cmd=\"echo edited > $@\")\n",

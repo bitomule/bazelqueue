@@ -24,6 +24,9 @@ const MINIMUM_MEMORY_MIB: u64 = 512;
 const SHORTEST_WALL_SECONDS: f64 = 10.0;
 /// A run that kept most of its reservation busy may have been held back by it.
 const SATURATED: f64 = 0.75;
+/// A target whose latest runs all finished this fast is expected to stay cheap.
+const CHEAP_WALL_SECONDS: f64 = 20.0;
+const CHEAP_RUNS: usize = 2;
 
 #[derive(Default, Serialize, Deserialize)]
 struct History {
@@ -35,6 +38,8 @@ struct Entry {
     cores: Vec<f64>,
     #[serde(default)]
     memory_mib: Vec<u64>,
+    #[serde(default)]
+    wall_seconds: Vec<f64>,
     updated: u64,
 }
 
@@ -43,14 +48,34 @@ struct Entry {
 pub struct Usage {
     pub cores: Vec<f64>,
     pub memory_mib: Vec<u64>,
+    /// Wall time of the same invocation's latest runs; never borrowed from related keys.
+    pub wall_seconds: Vec<f64>,
 }
 
 impl Usage {
     pub fn cores(cores: &[f64]) -> Self {
         Self {
             cores: cores.to_vec(),
-            memory_mib: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    pub fn walls(wall_seconds: &[f64]) -> Self {
+        Self {
+            wall_seconds: wall_seconds.to_vec(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the latest runs of this exact invocation all finished in seconds.
+    pub fn predicts_cheap(&self) -> bool {
+        self.wall_seconds.len() >= CHEAP_RUNS
+            && self
+                .wall_seconds
+                .iter()
+                .rev()
+                .take(CHEAP_RUNS)
+                .all(|wall| *wall <= CHEAP_WALL_SECONDS)
     }
 }
 
@@ -219,11 +244,16 @@ pub fn budget(config: &Config, invocation: &Invocation, usage: &Usage) -> Option
 /// same command in the same repository.
 pub fn lookup(root: &Path, key: &str) -> Usage {
     let mut history = load(root);
+    let mut wall_seconds = Vec::new();
     if let Some(entry) = history.entries.remove(key) {
-        return Usage {
-            cores: entry.cores,
-            memory_mib: entry.memory_mib,
-        };
+        if !entry.cores.is_empty() {
+            return Usage {
+                cores: entry.cores,
+                memory_mib: entry.memory_mib,
+                wall_seconds: entry.wall_seconds,
+            };
+        }
+        wall_seconds = entry.wall_seconds;
     }
     let wanted = family(key);
     let mut related: Vec<&Entry> = history
@@ -249,10 +279,31 @@ pub fn lookup(root: &Path, key: &str) -> Usage {
     Usage {
         cores: cores.into_iter().collect(),
         memory_mib: memory_mib.into_iter().map(|mib| mib as u64).collect(),
+        wall_seconds,
     }
 }
 
 pub fn record(root: &Path, key: &str, cores: f64, memory_mib: Option<u64>) -> Result<()> {
+    update(root, key, |entry| {
+        entry.cores.push(cores);
+        keep_latest(&mut entry.cores);
+        if let Some(memory_mib) = memory_mib {
+            entry.memory_mib.push(memory_mib);
+            keep_latest(&mut entry.memory_mib);
+        }
+    })
+}
+
+/// Wall time is kept for every run, including those in the fast lane whose CPU
+/// says nothing about what a full build would need.
+pub fn record_wall(root: &Path, key: &str, wall_seconds: f64) -> Result<()> {
+    update(root, key, |entry| {
+        entry.wall_seconds.push(wall_seconds);
+        keep_latest(&mut entry.wall_seconds);
+    })
+}
+
+fn update(root: &Path, key: &str, change: impl FnOnce(&mut Entry)) -> Result<()> {
     platform::private_directory(root)?;
     let _lock = platform::wait_lock(&root.join("estimates.lock"))?;
     let mut history = load(root);
@@ -260,14 +311,10 @@ pub fn record(root: &Path, key: &str, cores: f64, memory_mib: Option<u64>) -> Re
     let entry = history.entries.entry(key.to_owned()).or_insert(Entry {
         cores: Vec::new(),
         memory_mib: Vec::new(),
+        wall_seconds: Vec::new(),
         updated,
     });
-    entry.cores.push(cores);
-    keep_latest(&mut entry.cores);
-    if let Some(memory_mib) = memory_mib {
-        entry.memory_mib.push(memory_mib);
-        keep_latest(&mut entry.memory_mib);
-    }
+    change(entry);
     entry.updated = updated;
     while history.entries.len() > KEYS {
         let oldest = history
@@ -547,6 +594,34 @@ mod tests {
     }
 
     #[test]
+    fn only_the_latest_runs_decide_whether_a_target_is_cheap() {
+        assert!(!Usage::default().predicts_cheap());
+        assert!(!Usage::walls(&[2.0]).predicts_cheap());
+        assert!(Usage::walls(&[2.0, 3.0]).predicts_cheap());
+        assert!(Usage::walls(&[300.0, 2.0, 3.0]).predicts_cheap());
+        assert!(!Usage::walls(&[2.0, 300.0, 3.0]).predicts_cheap());
+        assert!(!Usage::walls(&[2.0, 3.0, 40.0]).predicts_cheap());
+    }
+
+    #[test]
+    fn wall_time_is_kept_per_key_without_replacing_the_cpu_samples_of_the_family() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let workspace = workspace(&root.path().join("w"));
+        let unit = key(&invocation(&["test", "//:unit"], &workspace), &workspace);
+        let other = key(&invocation(&["test", "//:other"], &workspace), &workspace);
+        record(&state, &other, 4.0, None).unwrap();
+        for wall in [2.0, 3.0, 4.0, 5.0] {
+            record_wall(&state, &unit, wall).unwrap();
+        }
+        let usage = lookup(&state, &unit);
+        assert_eq!(usage.wall_seconds, vec![3.0, 4.0, 5.0]);
+        assert_eq!(usage.cores, vec![4.0]);
+        assert!(usage.predicts_cheap());
+        assert!(lookup(&state, &other).wall_seconds.is_empty());
+    }
+
+    #[test]
     fn measured_memory_replaces_the_share_derived_from_cpu() {
         let root = tempfile::tempdir().unwrap();
         let workspace = workspace(root.path());
@@ -554,6 +629,7 @@ mod tests {
         let usage = Usage {
             cores: vec![4.0],
             memory_mib: vec![1000, 9000, 1200],
+            ..Usage::default()
         };
         let estimated = budget(&config(), &test, &usage).unwrap();
         assert_eq!((estimated.cpu, estimated.memory_mib), (5, 1500));

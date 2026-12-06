@@ -475,7 +475,9 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
         prepared: generic || immediate || invocation.command_index.is_none(),
         workspace: workspace.to_string_lossy().into_owned(),
         fast_lane: !generic && config.fast_lane_slots > 0 && bazel::checkable(&invocation),
+        predicted_cheap: false,
     };
+    request.predicted_cheap = request.fast_lane && history.predicts_cheap();
     if generic {
         #[cfg(feature = "test-fixtures")]
         if backend
@@ -581,6 +583,8 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
                 let up_to_date = if let Some(budget) = check {
                     if !invocation.managed || !bazel::checkable(&invocation) {
                         Some(false)
+                    } else if request.predicted_cheap {
+                        Some(true)
                     } else {
                         match up_to_date(
                             &paths,
@@ -768,6 +772,14 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
         if let Err(error) = estimate::record(&paths.root, &estimate_key, cores, memory_mib) {
             report!("bazelqueue: estimate not saved: {error:#}");
         }
+    }
+    if !cancelled
+        && status.signal().is_none()
+        && let Some((_, _, started)) = &measured
+        && let Err(error) =
+            estimate::record_wall(&paths.root, &estimate_key, started.elapsed().as_secs_f64())
+    {
+        report!("bazelqueue: estimate not saved: {error:#}");
     }
     let stopped = if generic || (status.signal().is_none() && !cancelled) {
         true
