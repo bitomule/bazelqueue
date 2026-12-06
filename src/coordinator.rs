@@ -1011,10 +1011,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                     if let Ok(updated)=Config::load(&paths) {config=updated;}
                     let sampled_jobs=store.jobs()?;
                     let sample=sample_resources(&paths, &config, &mut sampler, started.elapsed().as_millis() as u64, &sampled_jobs);
-                    crate::resources::refresh_resident(&sample,&mut resident,||sampled_jobs.iter().filter(|job|job.holds_metered_capacity() || (job.state=="queued" && job.server.is_some())).map(|job| {
-                        let owners:Vec<_>=job.child.iter().cloned().chain(job.server.iter().map(|server|server.identity.clone())).collect();
-                        (job.request.id.clone(),platform::process_memory(&owners))
-                    }).collect());
+                    crate::resources::refresh_resident(&sample,&mut resident,||sampled_jobs.iter().filter_map(|job|Some((job.request.id.clone(),platform::process_memory(&crate::resources::resident_owners(&sampled_jobs,job)?)))).collect());
                     let builds=sampled_jobs.iter().filter(|job|job.holds_build_capacity() && job.request.prepared).filter_map(|job|Some((job.request.id.clone(),job.request.lane.clone(),*resident.get(&job.request.id)?)));
                     if lane_memory.observe(builds) {store.save_lane_memory(&lane_memory)?;}
                     monitor.update(sample, &config);
@@ -1178,15 +1175,14 @@ pub async fn run(paths: Paths) -> Result<()> {
                     .iter_mut()
                     .find(|job| job.sequence == sequence)
                     .expect("scheduler returned an existing sequence");
+                let fresh_memory = capacity.fast_fresh_mib(&config, job);
                 job.fast = FastLane::Checking {
                     queued: job.request.budget.clone(),
                 };
                 job.request.budget = config.fast_budget();
                 job.state = "preparing".into();
                 store.save(job)?;
-                capacity.new_memory_mib = capacity
-                    .new_memory_mib
-                    .saturating_sub(job.request.budget.memory_mib);
+                capacity.new_memory_mib = capacity.new_memory_mib.saturating_sub(fresh_memory);
                 if let Some((_, reply)) = sessions.get(&job.request.id) {
                     notify(
                         reply,
@@ -1517,10 +1513,11 @@ fn handle(
                     job.request.lane = lane;
                     job.request.prepared = true;
                     job.server = server;
-                    let admitting = monitor.mode() == Pressure::Normal
-                        && !store.drained()?
-                        && legacy_owners(paths, store, config)
-                            .is_ok_and(|owners| owners.is_empty());
+                    let admitting =
+                        matches!(monitor.mode(), Pressure::Normal | Pressure::Overloaded)
+                            && !store.drained()?
+                            && legacy_owners(paths, store, config)
+                                .is_ok_and(|owners| owners.is_empty());
                     match (&job.fast, up_to_date) {
                         (FastLane::Checking { .. }, Some(true)) if admitting => {
                             job.fast = FastLane::Admitted;
@@ -1882,6 +1879,7 @@ mod tests {
                     prepared: true,
                     workspace: "workspace".into(),
                     fast_lane: false,
+                    predicted_cheap: false,
                 })
                 .unwrap();
             job.state = state.into();

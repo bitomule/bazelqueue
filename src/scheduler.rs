@@ -103,6 +103,15 @@ impl Capacity {
             .max(self.resident_mib.get(&job.request.id).copied().unwrap_or(0))
     }
 
+    /// What a fast-lane check takes from free memory: the workspace's live
+    /// Bazel server, already measured for this job, is out of it.
+    pub fn fast_fresh_mib(&self, config: &Config, job: &Job) -> u64 {
+        config
+            .fast_budget()
+            .memory_mib
+            .saturating_sub(self.resident_mib.get(&job.request.id).copied().unwrap_or(0))
+    }
+
     /// What a start takes from free memory: a live server is already out of it.
     fn fresh_mib(&self, job: &Job) -> u64 {
         job.request
@@ -443,10 +452,12 @@ pub fn grants(jobs: &[Job], config: &Config, capacity: &Capacity) -> Grants {
 /// A check runs only where Bazel has built before: a first invocation in a
 /// workspace never passed one in the measured history.
 pub fn fast_lane(jobs: &[Job], config: &Config, capacity: &Capacity) -> Vec<u64> {
-    if capacity.drained || capacity.legacy_active || capacity.pressure != Pressure::Normal {
+    if capacity.drained
+        || capacity.legacy_active
+        || !matches!(capacity.pressure, Pressure::Normal | Pressure::Overloaded)
+    {
         return Vec::new();
     }
-    let memory = config.fast_budget().memory_mib;
     let mut slots = jobs.iter().filter(|job| job.holds_fast_capacity()).count();
     let mut fresh_memory = 0_u64;
     let mut chosen: Vec<&Job> = Vec::new();
@@ -457,6 +468,7 @@ pub fn fast_lane(jobs: &[Job], config: &Config, capacity: &Capacity) -> Vec<u64>
             && !job.request.prepared
             && job.fast == FastLane::Unchecked
     }) {
+        let memory = capacity.fast_fresh_mib(config, job);
         if slots >= config.fast_lane_slots as usize
             || fresh_memory.saturating_add(memory) > capacity.new_memory_mib
         {
@@ -565,6 +577,7 @@ mod tests {
                 prepared: true,
                 workspace: lane.into(),
                 fast_lane: false,
+                predicted_cheap: false,
             },
             state: state.into(),
             child: None,
@@ -1158,10 +1171,10 @@ mod tests {
         assert_eq!(reason(&jobs[1], &jobs, &short), "waiting for free memory");
     }
     #[test]
-    fn only_a_machine_without_limits_opens_the_fast_lane() {
+    fn a_machine_short_of_memory_or_swapping_closes_the_fast_lane() {
         let jobs = vec![built(1, "w", 0), candidate(2, "w")];
         assert_eq!(fast_lane(&jobs, &config(), &capacity()), vec![2]);
-        for pressure in [Pressure::Overloaded, Pressure::Constrained, Pressure::Held] {
+        for pressure in [Pressure::Constrained, Pressure::Held] {
             let limited = Capacity {
                 pressure,
                 ..capacity()
@@ -1769,6 +1782,48 @@ mod tests {
         ] {
             assert!(fast_lane(&jobs, &config(), &capacity).is_empty());
         }
+    }
+    #[test]
+    fn fast_lane_stays_open_while_only_the_cpu_is_overloaded() {
+        let jobs = vec![built(1, "w", 0), candidate(2, "w")];
+        for (pressure, open) in [
+            (Pressure::Normal, true),
+            (Pressure::Overloaded, true),
+            (Pressure::Constrained, false),
+            (Pressure::Held, false),
+        ] {
+            let capacity = Capacity {
+                pressure,
+                ..capacity()
+            };
+            assert_eq!(
+                !fast_lane(&jobs, &config(), &capacity).is_empty(),
+                open,
+                "{pressure:?}"
+            );
+        }
+    }
+    #[test]
+    fn a_live_workspace_server_is_not_fresh_memory_for_its_fast_lane_check() {
+        let config = config();
+        let jobs = vec![built(1, "w", 0), candidate(2, "w")];
+        let short = config.fast_budget().memory_mib - 1;
+        let cold = Capacity {
+            new_memory_mib: short,
+            ..capacity()
+        };
+        assert!(fast_lane(&jobs, &config, &cold).is_empty());
+        let warm = Capacity {
+            new_memory_mib: short,
+            resident_mib: [("2".to_owned(), 1200)].into(),
+            ..capacity()
+        };
+        assert_eq!(fast_lane(&jobs, &config, &warm), vec![2]);
+        let too_little = Capacity {
+            new_memory_mib: config.fast_budget().memory_mib - 1200 - 1,
+            ..warm
+        };
+        assert!(fast_lane(&jobs, &config, &too_little).is_empty());
     }
     #[test]
     fn a_fast_lane_run_holds_its_workspace_but_not_the_build_capacity() {

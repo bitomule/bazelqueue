@@ -320,6 +320,17 @@ call at its queue position, already prepared. Bazel's check only trusts the
 workspace's own action cache: results available only in a remote or disk cache
 still wait for a reservation. [Measurements](docs/admission-measurements.md#fast-lane-measurement-5-november-2026).
 
+**Cheap targets skip the check too.** When the last two runs of exactly this
+invocation (same repository, command, targets and flags) each finished within 20
+seconds, the call runs in the fast-lane slot without asking Bazel first, whatever
+the answer would have been. It keeps the slot's small budget and is never killed
+for taking longer; the next run is no longer predicted cheap if it did. The fast
+lane stays open while only the CPU is overloaded, and a workspace's live Bazel
+server, already out of the free memory, does not count against the slot's
+headroom. It stays closed under memory pressure, swapping, low disk and while
+draining.
+[Measurements](docs/admission-measurements.md#cheap-runs-behind-the-queue-6-december-2026).
+
 **Admission follows what the machine really has free.** Free memory is what macOS
 can hand over without compressing or swapping: free pages, file cache and
 purgeable pages. Bazel servers, Docker and other apps count because they occupy
