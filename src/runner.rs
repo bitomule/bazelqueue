@@ -110,6 +110,13 @@ struct Notices {
     hint: bool,
     queued: Option<Instant>,
     fast_lane: bool,
+    reason: Option<String>,
+}
+
+/// Waits an agent hears about again off a terminal: a full disk is the one wait an agent
+/// would otherwise take for a hang.
+fn about_disk(reason: &str) -> bool {
+    reason.contains("disk") || reason.contains("output base")
 }
 
 /// Agents read this line in their captured output at the moment they would
@@ -127,23 +134,37 @@ impl Notices {
             hint: reported && !verbose,
             queued: None,
             fast_lane: false,
+            reason: None,
         }
     }
     fn lines(&mut self, event: &Event, now: Instant) -> Vec<String> {
         let line = match event {
-            Event::Queued { position, reason } => match self.queued {
-                None => {
-                    self.queued = Some(now);
-                    Some(format!(
-                        "bazelqueue: queued {} at position {position} (waiting: {reason})",
-                        self.id
-                    ))
+            Event::Queued { position, reason } => {
+                let previous = self.reason.replace(reason.clone());
+                match self.queued {
+                    None => {
+                        self.queued = Some(now);
+                        Some(format!(
+                            "bazelqueue: queued {} at position {position} (waiting: {reason})",
+                            self.id
+                        ))
+                    }
+                    Some(_) if self.verbose => Some(format!(
+                        "bazelqueue: position {position}; waiting: {reason}"
+                    )),
+                    Some(_)
+                        if previous.as_deref() != Some(reason.as_str())
+                            && (about_disk(reason)
+                                || previous.as_deref().is_some_and(about_disk)) =>
+                    {
+                        Some(format!(
+                            "bazelqueue: still queued {}; waiting: {reason}",
+                            self.id
+                        ))
+                    }
+                    Some(_) => None,
                 }
-                Some(_) if self.verbose => Some(format!(
-                    "bazelqueue: position {position}; waiting: {reason}"
-                )),
-                Some(_) => None,
-            },
+            }
             Event::Grant { .. } if self.fast_lane => Some(format!(
                 "bazelqueue: started {} at once: Bazel reports nothing to rebuild",
                 self.id
@@ -185,9 +206,26 @@ struct Ledger {
     report: bool,
     fast_lane: bool,
     stall: Option<Stall>,
+    /// The output base Bazel named, where a full disk is measured.
+    lane: Option<PathBuf>,
 }
 
 impl Ledger {
+    /// Names the disk a build ran out of, with what it has free now.
+    fn locate_disk_full(&self, reason: String) -> String {
+        match &self.lane {
+            Some(lane) if reason.starts_with("disk full") => {
+                match platform::free_disk_mib([lane.as_path()]) {
+                    Some(free) => format!(
+                        "{reason} on the disk of {} ({free} MiB free); do not retry until space is freed",
+                        lane.display()
+                    ),
+                    None => reason,
+                }
+            }
+            _ => reason,
+        }
+    }
     fn summary(&self, code: i32, now: Instant) -> summary::Summary {
         let parsed = self.events.as_ref().and_then(|(path, owned)| {
             let written_by_this_run = fs::metadata(path)
@@ -214,7 +252,8 @@ impl Ledger {
             reason: self
                 .stall
                 .map(|stall| stall.reason())
-                .or_else(|| parsed.as_ref().and_then(|events| events.reason.clone())),
+                .or_else(|| parsed.as_ref().and_then(|events| events.reason.clone()))
+                .map(|reason| self.locate_disk_full(reason)),
             tests_total: parsed.as_ref().map_or(0, |events| events.tests_total),
             tests_cached: parsed.as_ref().map_or(0, |events| events.tests_cached),
             failures: parsed.map(|events| events.failures).unwrap_or_default(),
@@ -511,6 +550,7 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
         report: !immediate,
         fast_lane: false,
         stall: None,
+        lane: None,
     };
     let mut notices = Notices::new(&id, ledger.report);
     let requested_cpu;
@@ -578,6 +618,7 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
                     }
                     if let Some(server) = &server {
                         request.lane = server.output_base.clone();
+                        ledger.lane = Some(PathBuf::from(&server.output_base));
                     }
                 }
                 let up_to_date = if let Some(budget) = check {
@@ -1155,7 +1196,70 @@ mod tests {
             report: false,
             fast_lane: false,
             stall: None,
+            lane: None,
         }
+    }
+
+    #[test]
+    fn a_build_that_ran_out_of_space_names_the_disk_and_says_not_to_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let events = directory.path().join("events.json");
+        fs::write(
+            &events,
+            r#"{"progress":{"stderr":"No space left on device"}}"#,
+        )
+        .unwrap();
+        let ledger = Ledger {
+            lane: Some(directory.path().to_owned()),
+            ..ledger(Some((events, true)))
+        };
+        let reason = ledger.summary(36, Instant::now()).reason.unwrap();
+        assert!(
+            reason.starts_with(&format!(
+                "disk full (No space left on device) on the disk of {} (",
+                directory.path().display()
+            )) && reason.ends_with("MiB free); do not retry until space is freed"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn an_agent_hears_again_when_its_wait_turns_to_the_disk() {
+        let mut agent = Notices {
+            id: "7-2".into(),
+            quiet: false,
+            verbose: false,
+            hint: false,
+            queued: None,
+            fast_lane: false,
+            reason: None,
+        };
+        let start = Instant::now();
+        let queued = |reason: &str| Event::Queued {
+            position: 1,
+            reason: reason.into(),
+        };
+        let mut printed = Vec::new();
+        for reason in [
+            "resource capacity",
+            "workspace is busy",
+            "disk almost full",
+            "disk almost full; bazelqueue is removing unused output bases",
+            "disk almost full; bazelqueue is removing unused output bases",
+            "resource capacity",
+            "workspace is busy",
+        ] {
+            printed.extend(agent.lines(&queued(reason), start));
+        }
+        assert_eq!(
+            printed,
+            [
+                "bazelqueue: queued 7-2 at position 1 (waiting: resource capacity)",
+                "bazelqueue: still queued 7-2; waiting: disk almost full",
+                "bazelqueue: still queued 7-2; waiting: disk almost full; bazelqueue is removing unused output bases",
+                "bazelqueue: still queued 7-2; waiting: resource capacity",
+            ]
+        );
     }
 
     const FAILED_TEST: &str = r#"{"id":{"testSummary":{"label":"//app:tests"}},"testSummary":{"overallStatus":"FAILED"}}"#;
@@ -1232,6 +1336,7 @@ mod tests {
             hint: true,
             queued: None,
             fast_lane: false,
+            reason: None,
         };
         let mut printed = Vec::new();
         for (offset, event) in [queued(3), queued(2), queued(1), grant.clone()]
