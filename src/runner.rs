@@ -116,7 +116,7 @@ struct Notices {
 /// Waits an agent hears about again off a terminal: a full disk is the one wait an agent
 /// would otherwise take for a hang.
 fn about_disk(reason: &str) -> bool {
-    reason.contains("disk") || reason.contains("output base")
+    reason.contains("disk")
 }
 
 /// Agents read this line in their captured output at the moment they would
@@ -1243,9 +1243,9 @@ mod tests {
         for reason in [
             "resource capacity",
             "workspace is busy",
+            "low disk space",
             "disk almost full",
-            "disk almost full; bazelqueue is removing unused output bases",
-            "disk almost full; bazelqueue is removing unused output bases",
+            "disk almost full",
             "resource capacity",
             "workspace is busy",
         ] {
@@ -1255,8 +1255,8 @@ mod tests {
             printed,
             [
                 "bazelqueue: queued 7-2 at position 1 (waiting: resource capacity)",
+                "bazelqueue: still queued 7-2; waiting: low disk space",
                 "bazelqueue: still queued 7-2; waiting: disk almost full",
-                "bazelqueue: still queued 7-2; waiting: disk almost full; bazelqueue is removing unused output bases",
                 "bazelqueue: still queued 7-2; waiting: resource capacity",
             ]
         );
