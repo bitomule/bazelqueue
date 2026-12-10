@@ -114,7 +114,12 @@ needed for an agent to read it at the moment it would start polling.
 
 - **Run Bazel in the background and wait for the process to exit.** Do not poll
   `bazelqueue status`, `pgrep` or the log in a loop. While queued, a call prints
-  one line with its request ID; it prints nothing more until the build starts.
+  one line with its request ID; it prints nothing more until the build starts,
+  except when the wait is about the disk: each change of that reason prints a
+  `bazelqueue: still queued ID; waiting: ...` line, so a long wait for space is
+  not mistaken for a hang.
+- **`reason=disk full` means the disk ran out of space,** named in the summary
+  with what it has free. Retrying at once fails the same way: free space first.
 - **Read only the summary.** The last lines of every build start with
   `bazelqueue: finished` and `bazelqueue: FAILED`: exit code, queue wait, run
   time, and each failed test or target with its `test.log` path. Open a test log
