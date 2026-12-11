@@ -95,6 +95,7 @@ fn job(sequence: u64, request: Request, state: &str) -> Job {
         stall: None,
         queued_at_ms: None,
         wait: None,
+        waited_ms: Default::default(),
     }
 }
 

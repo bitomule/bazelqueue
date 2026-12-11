@@ -537,7 +537,11 @@ pub fn waiting<'a>(job: &Job, jobs: &[Job], capacity: &'a Capacity) -> (WaitKind
     ) && jobs.iter().any(|other| other.holds_metered_capacity())
     {
         (
-            WaitKind::ReducedAdmission,
+            if capacity.pressure == Pressure::Overloaded {
+                WaitKind::CpuOverload
+            } else {
+                WaitKind::ReducedAdmission
+            },
             capacity.reason.as_deref().unwrap_or("reduced admission"),
         )
     } else if capacity.fresh_mib(job) > capacity.new_memory_mib {
@@ -597,6 +601,7 @@ mod tests {
             stall: None,
             queued_at_ms: None,
             wait: None,
+            waited_ms: Default::default(),
         }
     }
     fn capacity() -> Capacity {

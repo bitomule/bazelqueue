@@ -317,6 +317,9 @@ fn show(event: Event, json: bool) -> Result<()> {
                 cpu
             );
         }
+        if let Some(day) = bazelqueue::utilization::Day::of(&snapshot.utilization).describe() {
+            println!("{day}");
+        }
         for owner in snapshot.legacy {
             println!("legacy {} draining", owner.pid);
         }

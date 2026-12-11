@@ -324,6 +324,18 @@ fn queue_positions_and_fifo_follow_actual_backend_completion() {
             .unwrap();
         assert!(error.contains("bazelqueue:"));
     }
+    let snapshot = harness.wait(|s| {
+        s.jobs.iter().filter(|job| job.state == "finished").count() == 3
+            && !bazelqueue::utilization::Day::of(&s.utilization)
+                .waited_ms
+                .is_empty()
+    });
+    let held: Vec<bool> = snapshot
+        .jobs
+        .iter()
+        .map(|job| job.waited_ms.is_empty())
+        .collect();
+    assert_eq!(held, [true, false, false]);
 }
 
 #[test]

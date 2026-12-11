@@ -244,10 +244,13 @@ pub struct Job {
     /// Where a queued job stands and what holds it, as the queue last judged it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<Wait>,
+    /// Milliseconds this job spent queued, by what held it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub waited_ms: std::collections::BTreeMap<WaitKind, u64>,
 }
 
 /// What holds a queued job, for programs; `Wait::reason` is the same fact for people.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitKind {
     Draining,
@@ -255,9 +258,26 @@ pub enum WaitKind {
     LegacyDraining,
     MemoryHeld,
     ReducedAdmission,
+    CpuOverload,
     WorkspaceBusy,
     WaitingForMemory,
     Capacity,
+}
+
+impl WaitKind {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Draining => "queue draining",
+            Self::Maintenance => "maintenance",
+            Self::LegacyDraining => "legacy calls draining",
+            Self::MemoryHeld => "memory held",
+            Self::ReducedAdmission => "reduced admission",
+            Self::CpuOverload => "CPU overload",
+            Self::WorkspaceBusy => "workspace busy",
+            Self::WaitingForMemory => "waiting for free memory",
+            Self::Capacity => "reserved capacity",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -265,6 +285,9 @@ pub struct Wait {
     pub position: usize,
     pub kind: WaitKind,
     pub reason: String,
+    /// Unix milliseconds since which `kind` has held the job.
+    #[serde(default)]
+    pub since_ms: u64,
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -292,6 +315,28 @@ impl FastLane {
 }
 
 impl Job {
+    /// Judges what holds the job now (None once it leaves the queue) and moves
+    /// the time the previous reason held it into `waited_ms`. Returns whether
+    /// anything to persist changed.
+    pub fn judge_wait(&mut self, next: Option<Wait>, now_ms: u64) -> bool {
+        let previous = self.wait.take();
+        let kept = previous
+            .as_ref()
+            .zip(next.as_ref())
+            .is_some_and(|(previous, next)| previous.kind == next.kind);
+        if let Some(previous) = previous.as_ref().filter(|_| !kept) {
+            *self.waited_ms.entry(previous.kind).or_default() +=
+                now_ms.saturating_sub(previous.since_ms);
+        }
+        self.wait = next.map(|wait| Wait {
+            since_ms: match &previous {
+                Some(previous) if kept => previous.since_ms,
+                _ => now_ms,
+            },
+            ..wait
+        });
+        self.wait != previous
+    }
     pub fn holds_capacity(&self) -> bool {
         matches!(
             self.state.as_str(),
@@ -435,6 +480,39 @@ pub async fn receive<R: AsyncRead + Unpin, T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_job_keeps_how_long_each_reason_held_it() {
+        let request = serde_json::json!({
+            "sequence":1,"state":"queued","child":null,"server":null,"code":null,"cancel":false,
+            "request":{"id":"1","owner":{"pid":1,"birth":"b"},"lane":"l","workspace":"w",
+            "command":"test","prepared":true,"budget":{"cpu":1,"memory_mib":256,"exclusive":false}}
+        });
+        let mut job: Job = serde_json::from_value(request).unwrap();
+        let held = |kind, position| {
+            Some(Wait {
+                position,
+                kind,
+                reason: kind.describe().into(),
+                since_ms: 0,
+            })
+        };
+        assert!(job.judge_wait(held(WaitKind::WaitingForMemory, 2), 1_000));
+        assert!(!job.judge_wait(held(WaitKind::WaitingForMemory, 2), 4_000));
+        assert!(job.judge_wait(held(WaitKind::WaitingForMemory, 1), 6_000));
+        assert!(job.judge_wait(held(WaitKind::ReducedAdmission, 1), 9_000));
+        assert!(job.judge_wait(None, 10_000));
+        assert!(!job.judge_wait(None, 20_000));
+        assert_eq!(
+            job.waited_ms,
+            [
+                (WaitKind::WaitingForMemory, 8_000),
+                (WaitKind::ReducedAdmission, 1_000)
+            ]
+            .into()
+        );
+        let restored: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert_eq!(restored.waited_ms, job.waited_ms);
+    }
     #[test]
     fn requests_without_a_priority_are_normal_and_priorities_round_trip() {
         let request = serde_json::json!({

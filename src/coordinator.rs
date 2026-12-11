@@ -944,6 +944,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     let mut lane_memory = store.lane_memory()?;
     let mut last_flush = Instant::now();
     let mut resident = HashMap::<String, u64>::new();
+    let mut reserved_mib = HashMap::<String, u64>::new();
     let mut tick = 0;
     let mut probing = std::collections::HashSet::new();
     let mut unresponsive: HashMap<String, tokio::time::Instant> = HashMap::new();
@@ -1013,7 +1014,15 @@ pub async fn run(paths: Paths) -> Result<()> {
                     let sample=sample_resources(&paths, &config, &mut sampler, started.elapsed().as_millis() as u64, &sampled_jobs);
                     crate::resources::refresh_resident(&sample,&mut resident,||sampled_jobs.iter().filter_map(|job|Some((job.request.id.clone(),platform::process_memory(&crate::resources::resident_owners(&sampled_jobs,job)?)))).collect());
                     let builds=sampled_jobs.iter().filter(|job|job.holds_build_capacity() && job.request.prepared).filter_map(|job|Some((job.request.id.clone(),job.request.lane.clone(),*resident.get(&job.request.id)?)));
-                    if lane_memory.observe(builds) {store.save_lane_memory(&lane_memory)?;}
+                    reserved_mib.retain(|id,_|sampled_jobs.iter().any(|job|&job.request.id==id));
+                    reserved_mib.extend(sampled_jobs.iter().filter(|job|job.holds_build_capacity()).map(|job|(job.request.id.clone(),job.request.budget.memory_mib)));
+                    let ended=lane_memory.observe(builds);
+                    if !ended.is_empty() {
+                        store.save_lane_memory(&lane_memory)?;
+                        for (id,peak) in ended {
+                            if let Some(reserved)=reserved_mib.get(&id) {usage.record_run(unix_ms(),*reserved,peak);}
+                        }
+                    }
                     monitor.update(sample, &config);
                 }
 
@@ -1060,6 +1069,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                         unresponsive.remove(&job.request.id);
                     }
                     if job.state == "queued" {
+                        job.judge_wait(None, unix_ms());
                         job.state = "cancelled".into();
                         job.code = Some(130);
                         job.reason = Some("guardian disappeared while queued".into());
@@ -1169,6 +1179,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                             .get(&job.request.id)
                             .is_none_or(|time| tokio::time::Instant::now() >= *time))
             };
+            let now_ms = unix_ms();
             let candidates: Vec<_> = jobs.iter().filter(connected).cloned().collect();
             for sequence in scheduler::fast_lane(&candidates, &config, &capacity) {
                 let job = jobs
@@ -1180,6 +1191,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                     queued: job.request.budget.clone(),
                 };
                 job.request.budget = config.fast_budget();
+                job.judge_wait(None, now_ms);
                 job.state = "preparing".into();
                 store.save(job)?;
                 capacity.new_memory_mib = capacity.new_memory_mib.saturating_sub(fresh_memory);
@@ -1233,6 +1245,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                     .iter_mut()
                     .find(|job| job.sequence == sequence)
                     .expect("scheduler returned an existing sequence");
+                job.judge_wait(None, now_ms);
                 job.state = if job.request.prepared {
                     "starting"
                 } else {
@@ -1255,9 +1268,11 @@ pub async fn run(paths: Paths) -> Result<()> {
                 notices.remove(&job.request.id);
             }
             let waiting: Vec<_> = jobs.iter().filter(|job| job.state == "queued").collect();
+            let mut held_by = std::collections::BTreeMap::new();
             for job in waiting.iter() {
                 let position = scheduler::queue_position(&jobs, job);
                 let (kind, reason) = scheduler::waiting(job, &jobs, &capacity);
+                *held_by.entry(kind).or_insert(0) += 1;
                 let notice = (position, reason.to_owned());
                 if notices.get(&job.request.id) != Some(&notice)
                     && let Some((_, reply)) = sessions.get(&job.request.id)
@@ -1275,10 +1290,10 @@ pub async fn run(paths: Paths) -> Result<()> {
                     position,
                     kind,
                     reason: reason.to_owned(),
+                    since_ms: 0,
                 };
-                if job.wait.as_ref() != Some(&wait) {
-                    let mut waiting = (*job).clone();
-                    waiting.wait = Some(wait);
+                let mut waiting = (*job).clone();
+                if waiting.judge_wait(Some(wait), now_ms) {
                     store.save(&waiting)?;
                 }
             }
@@ -1315,6 +1330,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                     * 100.0
                     / config.memory_capacity_mib as f64,
                 host_cpu_percent: monitor.signals.sample.cpu_busy_percent,
+                waiting: held_by,
             });
             if last_flush.elapsed() >= Duration::from_secs(1) {
                 store.save_utilization(&usage)?;
@@ -1579,6 +1595,12 @@ fn handle(
         }
     }
     Ok(())
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 fn record_passes(store: &Store, jobs: &mut [Job], overtaken: &[u64]) -> Result<()> {
