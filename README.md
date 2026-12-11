@@ -183,8 +183,10 @@ and reason. `status --json` includes those details in the retained job records.
 Each queued job there also carries `queued_at_ms` (Unix milliseconds when it
 entered the queue) and `wait` with its `position`, a typed `kind` and the
 `reason` text for people. `kind` is one of `draining`, `maintenance`,
-`legacy_draining`, `memory_held`, `reduced_admission`, `workspace_busy`,
-`waiting_for_memory` or `capacity`. All of these fields are additive.
+`legacy_draining`, `memory_held`, `reduced_admission` (swap, memory pressure or
+low disk), `cpu_overload`, `workspace_busy`, `waiting_for_memory` or `capacity`.
+Every job also keeps `waited_ms`: the milliseconds it spent queued under each
+`kind`. All of these fields are additive.
 Recovered requests with no known result end with exit 125; `bazelqueue wait ID`
 reports that failure even if the guardian could not save a summary. Explicit
 disk-full evidence is shown as such; an environmental exit code alone is not
@@ -239,6 +241,7 @@ ${EDITOR:-vi} ~/.local/state/bazelqueue/config.toml
 | `max_builds` | Target concurrency for large managed builds. Default: **2** (bounded by machine size); smaller estimated runs can share remaining capacity. |
 | `cpu_capacity` | The total CPU token budget shared by admitted builds. |
 | `memory_capacity_mib` | The total estimated invocation memory budget. |
+| `action_memory_mib` | Memory Bazel may plan local actions against. Unset by default: it follows `memory_capacity_mib` (two thirds of it), so lowering the capacity lowers it too. Set by hand, it must fit `memory_capacity_mib`; when it does not, every command and `bazelqueue doctor` name the value to set and the file. A value equal to what older setups wrote for this Mac counts as unset. |
 | `jobs` | The cap on actions Bazel keeps in flight, cache checks included. Default: **64**; the reserved CPUs, not this, limit what runs locally. |
 | `worker_instances` | Worker and multiplex-worker instance caps. |
 | `memory_safety_mib` | Free-memory margin, at least 5% of RAM. Default: **1024 MiB**. |
@@ -296,8 +299,11 @@ build or test ends, bazelqueue records how many cores its Bazel server, workers,
 actions and tests kept busy on average. The next run of the same command,
 targets and flags in the same repository (any of its worktrees) reserves 1.25
 times the busiest of the last three runs, at least 2 CPUs, with memory in the
-same proportion: a cached test run on an 8 CPU / 9 GiB budget asks for 2 CPU and
-2304 MiB. Flags that pick tests or shape their output rather than what gets
+same proportion when it has no memory history: a cached test run on an 8 CPU /
+9 GiB budget asks for 2 CPU and 2304 MiB. Once the same command, targets and
+flags have run, memory is 1.25 times the median of their last three peaks
+instead, and the larger peak of another build in the same worktree no longer
+raises it. Flags that pick tests or shape their output rather than what gets
 built (`--test_filter`, `--test_arg`, `--test_output`, `--test_env`,
 `--runs_per_test`, `--[no]cache_test_results`, `--build_event_json_file`,
 `--execution_log_json_file`) do not count, so runs that only change them share
@@ -359,9 +365,15 @@ blind sensor stops it completely. `status` reports macOS's pressure level in
 `pressure`; what holds the queue is in `resources.reason`.
 
 Reservations follow measurements too. A running job counts as the larger of its
-reservation and the resident memory of its Bazel server and children. Each output
-base remembers the peak of its latest three builds, and a new build there reserves
-that peak plus a quarter, never less than 1536 MiB within its share. A live server
+reservation and the memory macOS charges its Bazel server and every descendant
+(workers, compilers, tests): their physical footprint, which Activity Monitor
+shows as Memory. Unlike resident size, it keeps counting what the compressor or
+swap holds and leaves out file pages macOS can drop; on a swapping Mac a Bazel
+server measured 84 MiB resident against 905 MiB of footprint. Each output
+base remembers the peak of its latest three builds, and a new build there without
+memory history of its own reserves that peak plus a quarter, never less than
+1536 MiB within its share. Peaks measured as resident size by older versions are
+discarded. A live server
 needs only what it will still grow. A build that does not fit waits for free memory instead of starting on a token
 reservation. With no build running and nothing holding admission, one build may
 start below that figure, so that large apps cannot stop the queue for good. Reduced
@@ -378,7 +390,12 @@ actual host CPU use. Parallel builds count once in busy time. Percentages use
 observed time; partial hours and restart/sampling gaps are not presented as full
 hours of idle time. Reserved capacity includes preparation and quarantine; host
 CPU includes other applications. Metrics begin with this version and survive
-coordinator restarts.
+coordinator restarts. A `Last 24 h` line sums those hours: queued time over all
+jobs, split by what held them (`queued 42.8 h: waiting for free memory 21.4 h
+(50%), reduced admission 21.0 h (49%), …`), and the measured builds that ended
+with their average reservation beside their average peak footprint. In
+`status --json` each hour has `waited_ms` by kind, `measured_runs`,
+`reserved_mib` and `peak_mib`.
 
 | Environment variable | Use |
 |---|---|
