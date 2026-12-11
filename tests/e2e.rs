@@ -3018,6 +3018,36 @@ fn run_footprint_includes_owned_foreground_descendants() {
     );
 }
 
+/// What a server's tree is charged for, not what happens to be resident: a
+/// clean file mapping is resident but reclaimable, and memory macOS compressed
+/// or swapped out under pressure is charged but no longer resident.
+#[test]
+fn run_footprint_counts_charged_memory_of_server_descendants_not_mapped_files() {
+    let root = tempfile::Builder::new()
+        .prefix("bqf-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let mapped = root.path().join("mapped");
+    fs::write(&mapped, vec![1_u8; 512 * 1024 * 1024]).unwrap();
+    let socket = root.path().join("memory.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_fixture-backend"))
+        .arg("mapped-tree-hold")
+        .arg(&socket)
+        .arg(&mapped)
+        .spawn()
+        .unwrap();
+    let mut held = Harness::accepted(&listener);
+    let identity = platform::identity(server.id()).unwrap();
+    let memory = platform::process_memory(&[identity]);
+    held.write_all(b"F").unwrap();
+    assert!(server.wait().unwrap().success());
+    assert!(
+        (128..384).contains(&memory),
+        "expected the 128 MiB a grandchild wrote, without the 512 MiB file mapping: {memory} MiB"
+    );
+}
+
 #[test]
 fn hot_migration_tracks_late_legacy_calls_across_coordinator_restart() {
     let mut harness = Harness::new(1);
