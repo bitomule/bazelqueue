@@ -3065,11 +3065,8 @@ fn native_run_releases_build_capacity_while_target_remains_alive() {
 
 #[test]
 fn run_footprint_includes_owned_foreground_descendants() {
-    let root = tempfile::Builder::new()
-        .prefix("bqm-")
-        .tempdir_in("/private/tmp")
-        .unwrap();
-    let socket = root.path().join("memory.sock");
+    let sockets = common::sockets();
+    let socket = sockets.path().join("memory.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_fixture-backend"))
         .arg("tree-hold")
@@ -3092,13 +3089,11 @@ fn run_footprint_includes_owned_foreground_descendants() {
 /// or swapped out under pressure is charged but no longer resident.
 #[test]
 fn run_footprint_counts_charged_memory_of_server_descendants_not_mapped_files() {
-    let root = tempfile::Builder::new()
-        .prefix("bqf-")
-        .tempdir_in("/private/tmp")
-        .unwrap();
+    let root = common::scratch("bqf-");
     let mapped = root.path().join("mapped");
     fs::write(&mapped, vec![1_u8; 512 * 1024 * 1024]).unwrap();
-    let socket = root.path().join("memory.sock");
+    let sockets = common::sockets();
+    let socket = sockets.path().join("memory.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let mut server = Command::new(env!("CARGO_BIN_EXE_fixture-backend"))
         .arg("mapped-tree-hold")
