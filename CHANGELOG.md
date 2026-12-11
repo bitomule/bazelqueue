@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.19](https://github.com/bitomule/bazelqueue/compare/v0.1.18...v0.1.19) - 2026-12-11
+
+### Added
+
+- cheap runs use the fast lane under CPU overload and skip the check once predicted cheap ([#59](https://github.com/bitomule/bazelqueue/pull/59))
+
+### Fixed
+
+- reserve the memory builds really use and report queue waits by reason ([#62](https://github.com/bitomule/bazelqueue/pull/62))
+- name the full disk in a failed build's summary and announce disk waits off a terminal ([#61](https://github.com/bitomule/bazelqueue/pull/61))
+
 ## [0.1.18](https://github.com/bitomule/bazelqueue/compare/v0.1.17...v0.1.18) - 2026-12-03
 
 ### Fixed
