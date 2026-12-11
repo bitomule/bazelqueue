@@ -118,6 +118,36 @@ fn main() {
                 .unwrap();
             process::exit(status.code().unwrap_or(1));
         }
+        Some("mapped-tree-hold") => {
+            let file = fs::File::open(&arguments[2]).unwrap();
+            let length = file.metadata().unwrap().len() as usize;
+            // SAFETY: a private read-only mapping of a file this process keeps open.
+            let mapping = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    length,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    std::os::fd::AsRawFd::as_raw_fd(&file),
+                    0,
+                )
+            };
+            assert_ne!(mapping, libc::MAP_FAILED);
+            // SAFETY: the mapping above is `length` readable bytes.
+            let pages = unsafe { std::slice::from_raw_parts(mapping.cast::<u8>(), length) };
+            let touched: u64 = pages
+                .iter()
+                .step_by(4096)
+                .map(|byte| u64::from(*byte))
+                .sum();
+            std::hint::black_box(touched);
+            let status = process::Command::new(env::current_exe().unwrap())
+                .arg("tree-hold")
+                .arg(&arguments[1])
+                .status()
+                .unwrap();
+            process::exit(status.code().unwrap_or(1));
+        }
         Some("memory-hold") => {
             let allocation = vec![1_u8; 128 * 1024 * 1024];
             let mut connection = UnixStream::connect(&arguments[1]).unwrap();

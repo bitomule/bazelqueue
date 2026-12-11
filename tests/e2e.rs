@@ -91,7 +91,7 @@ impl Harness {
             backend: PathBuf::from(env!("CARGO_BIN_EXE_fixture-backend")),
             cpu_capacity: 8,
             memory_capacity_mib: 4096,
-            action_memory_mib: 2048,
+            action_memory_mib: Some(2048),
             max_builds: parallel,
             pressure_recovery_samples: 1,
             ..Config::default()
@@ -324,6 +324,18 @@ fn queue_positions_and_fifo_follow_actual_backend_completion() {
             .unwrap();
         assert!(error.contains("bazelqueue:"));
     }
+    let snapshot = harness.wait(|s| {
+        s.jobs.iter().filter(|job| job.state == "finished").count() == 3
+            && !bazelqueue::utilization::Day::of(&s.utilization)
+                .waited_ms
+                .is_empty()
+    });
+    let held: Vec<bool> = snapshot
+        .jobs
+        .iter()
+        .map(|job| job.waited_ms.is_empty())
+        .collect();
+    assert_eq!(held, [true, false, false]);
 }
 
 #[test]
@@ -991,7 +1003,7 @@ fn lowering_limits_preserves_active_budget_and_reprofiles_waiters() {
     let mut config = Config::load(&harness.paths).unwrap();
     config.cpu_capacity = 4;
     config.memory_capacity_mib = 2048;
-    config.action_memory_mib = 1024;
+    config.action_memory_mib = Some(1024);
     config.save(&harness.paths).unwrap();
     let snapshot = harness.wait(|s| {
         s.cpu_capacity == 4
@@ -1159,6 +1171,63 @@ fn assert_upgraded(mut harness: Harness, previous: Snapshot) {
     let mut admitted = Harness::accepted(&build);
     admitted.write_all(b"F").unwrap();
     assert!(harness.children[0].wait().unwrap().success());
+}
+
+fn configure(harness: &Harness, memory_capacity_mib: u64, action_memory_mib: u64) {
+    fs::write(
+        &harness.paths.config,
+        format!(
+            "backend = {:?}\nmemory_capacity_mib = {memory_capacity_mib}\naction_memory_mib = {action_memory_mib}\n",
+            env!("CARGO_BIN_EXE_fixture-backend")
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn action_memory_written_by_setup_follows_a_lowered_memory_capacity() {
+    let harness = Harness::new(1);
+    let written_by_setup = (Config::default().memory_capacity_mib * 2 / 3).max(256);
+    for lowered in [written_by_setup - 1, written_by_setup / 2] {
+        configure(&harness, lowered, written_by_setup);
+        let show = harness.command().args(["config", "show"]).output().unwrap();
+        let text = String::from_utf8_lossy(&show.stdout);
+        assert!(show.status.success(), "{show:?}");
+        assert!(
+            text.contains(&format!(
+                "# action_memory_mib = {} follows memory_capacity_mib",
+                lowered * 2 / 3
+            )),
+            "{text}"
+        );
+    }
+}
+
+fn assert_action_memory_advice(harness: &Harness, command: &[&str]) {
+    let output = harness.command().args(command).output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{command:?}");
+    assert!(
+        error.contains(&format!(
+            "action_memory_mib = 5000 does not fit memory_capacity_mib = 4096: set action_memory_mib to at most 4096, or to 2730 (two thirds, the default), or delete the line so it follows memory_capacity_mib in {}",
+            harness.paths.config.display()
+        )),
+        "{command:?}: {error}"
+    );
+}
+
+#[test]
+fn an_action_memory_set_by_hand_that_no_longer_fits_says_what_to_set_and_where() {
+    let harness = Harness::new(1);
+    configure(&harness, 4096, 5000);
+    assert_action_memory_advice(&harness, &["config", "show"]);
+}
+
+#[test]
+fn doctor_warns_of_an_action_memory_that_no_longer_fits_before_a_build_fails() {
+    let harness = Harness::new(1);
+    configure(&harness, 4096, 5000);
+    assert_action_memory_advice(&harness, &["doctor"]);
 }
 
 #[test]
@@ -2996,11 +3065,8 @@ fn native_run_releases_build_capacity_while_target_remains_alive() {
 
 #[test]
 fn run_footprint_includes_owned_foreground_descendants() {
-    let root = tempfile::Builder::new()
-        .prefix("bqm-")
-        .tempdir_in("/private/tmp")
-        .unwrap();
-    let socket = root.path().join("memory.sock");
+    let sockets = common::sockets();
+    let socket = sockets.path().join("memory.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_fixture-backend"))
         .arg("tree-hold")
@@ -3015,6 +3081,34 @@ fn run_footprint_includes_owned_foreground_descendants() {
     assert!(
         memory >= 128,
         "descendant allocation was omitted: {memory} MiB"
+    );
+}
+
+/// What a server's tree is charged for, not what happens to be resident: a
+/// clean file mapping is resident but reclaimable, and memory macOS compressed
+/// or swapped out under pressure is charged but no longer resident.
+#[test]
+fn run_footprint_counts_charged_memory_of_server_descendants_not_mapped_files() {
+    let root = common::scratch("bqf-");
+    let mapped = root.path().join("mapped");
+    fs::write(&mapped, vec![1_u8; 512 * 1024 * 1024]).unwrap();
+    let sockets = common::sockets();
+    let socket = sockets.path().join("memory.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_fixture-backend"))
+        .arg("mapped-tree-hold")
+        .arg(&socket)
+        .arg(&mapped)
+        .spawn()
+        .unwrap();
+    let mut held = Harness::accepted(&listener);
+    let identity = platform::identity(server.id()).unwrap();
+    let memory = platform::process_memory(&[identity]);
+    held.write_all(b"F").unwrap();
+    assert!(server.wait().unwrap().success());
+    assert!(
+        (128..384).contains(&memory),
+        "expected the 128 MiB a grandchild wrote, without the 512 MiB file mapping: {memory} MiB"
     );
 }
 

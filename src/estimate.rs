@@ -36,7 +36,8 @@ struct History {
 #[derive(Serialize, Deserialize)]
 struct Entry {
     cores: Vec<f64>,
-    #[serde(default)]
+    /// Peak footprint of each run; resident-size samples of older versions are dropped.
+    #[serde(default, rename = "footprint_mib")]
     memory_mib: Vec<u64>,
     #[serde(default)]
     wall_seconds: Vec<f64>,
@@ -48,6 +49,8 @@ struct Entry {
 pub struct Usage {
     pub cores: Vec<f64>,
     pub memory_mib: Vec<u64>,
+    /// Whether `memory_mib` holds this invocation's own runs, not its repository's.
+    pub own_memory: bool,
     /// Wall time of the same invocation's latest runs; never borrowed from related keys.
     pub wall_seconds: Vec<f64>,
 }
@@ -220,12 +223,13 @@ pub fn budget(config: &Config, invocation: &Invocation, usage: &Usage) -> Option
     let typical = median(warm(command, &usage.cores))?;
     let cpu = ((typical * HEADROOM).ceil() as u32)
         .clamp(MINIMUM_CPU.min(config.cpu_capacity), config.cpu_capacity);
-    let memory_mib = match median(
+    let measured = median(
         warm(command, &usage.memory_mib)
             .into_iter()
             .map(|mib| mib as f64)
             .collect(),
-    ) {
+    );
+    let memory_mib = match measured {
         Some(measured) => ((measured * HEADROOM).ceil() as u64).clamp(
             MINIMUM_MEMORY_MIB.min(config.memory_capacity_mib),
             config.memory_capacity_mib,
@@ -236,7 +240,11 @@ pub fn budget(config: &Config, invocation: &Invocation, usage: &Usage) -> Option
         cpu,
         memory_mib,
         exclusive: false,
-        estimate: Some(Estimate { cpu, memory_mib }),
+        estimate: Some(Estimate {
+            cpu,
+            memory_mib,
+            measured_memory: measured.is_some() && usage.own_memory,
+        }),
     })
 }
 
@@ -249,6 +257,7 @@ pub fn lookup(root: &Path, key: &str) -> Usage {
         if !entry.cores.is_empty() {
             return Usage {
                 cores: entry.cores,
+                own_memory: !entry.memory_mib.is_empty(),
                 memory_mib: entry.memory_mib,
                 wall_seconds: entry.wall_seconds,
             };
@@ -279,6 +288,7 @@ pub fn lookup(root: &Path, key: &str) -> Usage {
     Usage {
         cores: cores.into_iter().collect(),
         memory_mib: memory_mib.into_iter().map(|mib| mib as u64).collect(),
+        own_memory: false,
         wall_seconds,
     }
 }
@@ -411,6 +421,7 @@ mod tests {
         assert_eq!(
             estimated.estimate,
             Some(Estimate {
+                measured_memory: false,
                 cpu: 2,
                 memory_mib: 2304
             })
@@ -633,6 +644,40 @@ mod tests {
         };
         let estimated = budget(&config(), &test, &usage).unwrap();
         assert_eq!((estimated.cpu, estimated.memory_mib), (5, 1500));
+    }
+
+    #[test]
+    fn a_target_reserves_its_own_measured_peak_and_forgets_resident_samples() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = workspace(&root.path().join("w"));
+        let state = root.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let build = invocation(&["build", "//:app"], &workspace);
+        let own = key(&build, &workspace);
+        let old = serde_json::json!({"entries": {
+            own.clone(): {"cores": [4.0], "memory_mib": [14], "updated": 1},
+        }});
+        std::fs::write(state.join("estimates.json"), old.to_string()).unwrap();
+        let config = config();
+        let unmeasured = budget(&config, &build, &lookup(&state, &own)).unwrap();
+        assert_eq!(unmeasured.memory_mib, 9216 * 5 / 8);
+        assert!(!unmeasured.estimate.unwrap().measured_memory);
+
+        record(&state, &own, 4.0, Some(1600)).unwrap();
+        let measured = budget(&config, &build, &lookup(&state, &own)).unwrap();
+        assert_eq!(measured.memory_mib, 2000);
+        assert!(measured.estimate.unwrap().measured_memory);
+
+        let other = invocation(&["build", "//:other"], &workspace);
+        let borrowed = lookup(&state, &key(&other, &workspace));
+        assert_eq!(borrowed.memory_mib, vec![1600]);
+        assert!(
+            !budget(&config, &other, &borrowed)
+                .unwrap()
+                .estimate
+                .unwrap()
+                .measured_memory
+        );
     }
 
     #[test]

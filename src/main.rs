@@ -194,7 +194,16 @@ async fn entry() -> Result<()> {
         }
         Control::Config {
             command: ConfigCommand::Show,
-        } => println!("{}", toml::to_string_pretty(&Config::load(&paths)?)?),
+        } => {
+            let config = Config::load(&paths)?;
+            print!("{}", toml::to_string_pretty(&config)?);
+            if config.action_memory_mib.is_none() {
+                println!(
+                    "# action_memory_mib = {} follows memory_capacity_mib (two thirds) while unset",
+                    config.action_memory_mib()
+                );
+            }
+        }
         Control::Setup {
             backend,
             bin_dir,
@@ -316,6 +325,9 @@ fn show(event: Event, json: bool) -> Result<()> {
                 hour.reserved_memory_percent_ms / observed,
                 cpu
             );
+        }
+        if let Some(day) = bazelqueue::utilization::Day::of(&snapshot.utilization).describe() {
+            println!("{day}");
         }
         for owner in snapshot.legacy {
             println!("legacy {} draining", owner.pid);

@@ -140,6 +140,11 @@ pub fn raise_to_measured(
             && job.metered()
             && !job.request.budget.exclusive
             && job.request.command != "exec"
+            && !job
+                .request
+                .budget
+                .estimate
+                .is_some_and(|estimate| estimate.measured_memory)
     }) {
         let floor = measured(&job.request.lane)
             .map_or(unmeasured, |peak| peak.max(unmeasured))
@@ -532,7 +537,11 @@ pub fn waiting<'a>(job: &Job, jobs: &[Job], capacity: &'a Capacity) -> (WaitKind
     ) && jobs.iter().any(|other| other.holds_metered_capacity())
     {
         (
-            WaitKind::ReducedAdmission,
+            if capacity.pressure == Pressure::Overloaded {
+                WaitKind::CpuOverload
+            } else {
+                WaitKind::ReducedAdmission
+            },
             capacity.reason.as_deref().unwrap_or("reduced admission"),
         )
     } else if capacity.fresh_mib(job) > capacity.new_memory_mib {
@@ -592,6 +601,7 @@ mod tests {
             stall: None,
             queued_at_ms: None,
             wait: None,
+            waited_ms: Default::default(),
         }
     }
     fn capacity() -> Capacity {
@@ -610,7 +620,7 @@ mod tests {
             cpu_capacity: 8,
             memory_capacity_mib: 2048,
             max_builds: 2,
-            action_memory_mib: 1024,
+            action_memory_mib: Some(1024),
             ..Config::default()
         }
     }
@@ -813,7 +823,7 @@ mod tests {
             cpu_capacity: 6,
             memory_capacity_mib: 8192,
             max_builds: 1,
-            action_memory_mib: 6144,
+            action_memory_mib: Some(6144),
             worker_instances: 2,
             ..Config::default()
         }
@@ -1209,6 +1219,29 @@ mod tests {
         );
     }
     #[test]
+    fn a_target_sized_by_its_own_peak_keeps_it_after_a_larger_build_in_its_worktree() {
+        let mut jobs = vec![job(1, "a", 1, false, "queued")];
+        jobs[0].request.budget.memory_mib = 700;
+        jobs[0].request.budget.estimate = Some(crate::protocol::Estimate {
+            cpu: 1,
+            memory_mib: 700,
+            measured_memory: true,
+        });
+        raise_to_measured(&mut jobs, &config(), &capacity(), |_| Some(1400));
+        assert_eq!(jobs[0].request.budget.memory_mib, 700);
+        jobs[0].request.budget.estimate =
+            jobs[0]
+                .request
+                .budget
+                .estimate
+                .map(|estimate| crate::protocol::Estimate {
+                    measured_memory: false,
+                    ..estimate
+                });
+        raise_to_measured(&mut jobs, &config(), &capacity(), |_| Some(1400));
+        assert_eq!(jobs[0].request.budget.memory_mib, 1400);
+    }
+    #[test]
     fn opaque_and_running_reservations_are_never_raised() {
         let mut jobs = vec![
             job(1, "a", 1, true, "queued"),
@@ -1403,7 +1436,7 @@ mod tests {
             cpu_capacity: 8,
             memory_capacity_mib: 9216,
             max_builds: 1,
-            action_memory_mib: 6144,
+            action_memory_mib: Some(6144),
             ..Config::default()
         }
     }
@@ -1414,6 +1447,7 @@ mod tests {
         job.request.budget.estimate = Some(crate::protocol::Estimate {
             cpu,
             memory_mib: job.request.budget.memory_mib,
+            measured_memory: false,
         });
         job
     }
@@ -1460,6 +1494,7 @@ mod tests {
             estimate: Some(crate::protocol::Estimate {
                 cpu: 2,
                 memory_mib: 2730,
+                measured_memory: false,
             }),
         };
         allocate_queued(&mut jobs, &config, &capacity());

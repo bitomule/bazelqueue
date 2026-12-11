@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Integrates observed intervals, not job durations (parallel jobs overlap).
+use crate::protocol::WaitKind;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Hour {
@@ -11,6 +13,16 @@ pub struct Hour {
     pub reserved_memory_percent_ms: f64,
     pub host_cpu_percent_ms: f64,
     pub host_cpu_observed_ms: u64,
+    /// Milliseconds queued jobs spent waiting, summed over jobs, by what held them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waited_ms: BTreeMap<WaitKind, u64>,
+    /// Measured builds that ended this hour, their summed reservations and peaks.
+    #[serde(default)]
+    pub measured_runs: u64,
+    #[serde(default)]
+    pub reserved_mib: u64,
+    #[serde(default)]
+    pub peak_mib: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -21,6 +33,68 @@ pub struct Observation {
     pub reserved_cpu_percent: f64,
     pub reserved_memory_percent: f64,
     pub host_cpu_percent: Option<f64>,
+    /// Queued jobs by what holds them.
+    pub waiting: BTreeMap<WaitKind, u32>,
+}
+
+/// What the retained hours say about waiting and memory.
+#[derive(Debug, Default, PartialEq)]
+pub struct Day {
+    pub waited_ms: BTreeMap<WaitKind, u64>,
+    pub measured_runs: u64,
+    pub reserved_mib: u64,
+    pub peak_mib: u64,
+}
+
+impl Day {
+    pub fn of(hours: &[Hour]) -> Self {
+        let mut day = Self::default();
+        for hour in hours {
+            for (kind, waited) in &hour.waited_ms {
+                *day.waited_ms.entry(*kind).or_default() += waited;
+            }
+            day.measured_runs += hour.measured_runs;
+            day.reserved_mib += hour.reserved_mib;
+            day.peak_mib += hour.peak_mib;
+        }
+        day
+    }
+
+    /// One line for people; None when the hours hold nothing to say.
+    pub fn describe(&self) -> Option<String> {
+        let hours = |ms: u64| ms as f64 / 3_600_000.0;
+        let total: u64 = self.waited_ms.values().sum();
+        let mut parts = Vec::new();
+        if total > 0 {
+            let mut reasons: Vec<_> = self.waited_ms.iter().filter(|(_, ms)| **ms > 0).collect();
+            reasons.sort_by_key(|(kind, ms)| (std::cmp::Reverse(**ms), **kind));
+            let reasons: Vec<_> = reasons
+                .into_iter()
+                .map(|(kind, ms)| {
+                    format!(
+                        "{} {:.1} h ({:.0}%)",
+                        kind.describe(),
+                        hours(*ms),
+                        *ms as f64 * 100.0 / total as f64
+                    )
+                })
+                .collect();
+            parts.push(format!(
+                "queued {:.1} h: {}",
+                hours(total),
+                reasons.join(", ")
+            ));
+        }
+        if self.measured_runs > 0 {
+            parts.push(format!(
+                "{} measured builds reserved {} MiB and peaked at {} MiB on average",
+                self.measured_runs,
+                self.reserved_mib / self.measured_runs,
+                self.peak_mib / self.measured_runs
+            ));
+        }
+        (!parts.is_empty()).then(|| format!("Last 24 h | {}", parts.join(" | ")))
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -46,21 +120,11 @@ impl Utilization {
                 while cursor < next.unix_ms {
                     let start = cursor / 3_600_000 * 3_600_000;
                     let duration = (start + 3_600_000).min(next.unix_ms) - cursor;
-                    let hour = match self
-                        .hours
-                        .iter_mut()
-                        .find(|hour| hour.start_unix_ms == start)
-                    {
-                        Some(hour) => hour,
-                        None => {
-                            self.hours.push(Hour {
-                                start_unix_ms: start,
-                                ..Hour::default()
-                            });
-                            self.hours.last_mut().unwrap()
-                        }
-                    };
+                    let hour = self.hour(start);
                     hour.observed_ms += duration;
+                    for (kind, jobs) in &previous.waiting {
+                        *hour.waited_ms.entry(*kind).or_default() += u64::from(*jobs) * duration;
+                    }
                     hour.busy_ms += if previous.busy { duration } else { 0 };
                     hour.reserved_cpu_percent_ms += previous.reserved_cpu_percent * duration as f64;
                     hour.reserved_memory_percent_ms +=
@@ -78,6 +142,32 @@ impl Utilization {
         self.hours.retain(|hour| hour.start_unix_ms >= first_hour);
         self.hours.sort_by_key(|hour| hour.start_unix_ms);
         self.previous = Some(next);
+    }
+    pub fn record_run(&mut self, unix_ms: u64, reserved_mib: u64, peak_mib: u64) {
+        let hour = self.hour(unix_ms / 3_600_000 * 3_600_000);
+        hour.measured_runs += 1;
+        hour.reserved_mib += reserved_mib;
+        hour.peak_mib += peak_mib;
+    }
+    fn hour(&mut self, start: u64) -> &mut Hour {
+        match self
+            .hours
+            .iter()
+            .position(|hour| hour.start_unix_ms == start)
+        {
+            Some(index) => &mut self.hours[index],
+            None => {
+                self.hours.push(Hour {
+                    start_unix_ms: start,
+                    ..Hour::default()
+                });
+                self.hours.sort_by_key(|hour| hour.start_unix_ms);
+                self.hours
+                    .iter_mut()
+                    .find(|hour| hour.start_unix_ms == start)
+                    .expect("the hour was just added")
+            }
+        }
     }
     pub fn visible_hours(&self, unix_ms: u64) -> Vec<Hour> {
         let current = unix_ms / 3_600_000 * 3_600_000;
@@ -100,7 +190,41 @@ mod tests {
             reserved_cpu_percent: reserved,
             reserved_memory_percent: reserved,
             host_cpu_percent: Some(80.0),
+            waiting: BTreeMap::new(),
         }
+    }
+    #[test]
+    fn waits_add_up_per_job_and_reason_and_runs_keep_reserved_beside_measured() {
+        let mut usage = Utilization::default();
+        let held = |time, memory, reduced| Observation {
+            waiting: [
+                (WaitKind::WaitingForMemory, memory),
+                (WaitKind::ReducedAdmission, reduced),
+            ]
+            .into(),
+            ..observation(time, true, 50.0)
+        };
+        usage.observe(held(3_598_000, 2, 0));
+        usage.observe(held(3_601_000, 1, 1));
+        usage.observe(held(3_603_000, 0, 0));
+        usage.record_run(3_602_500, 4096, 1100);
+        usage.record_run(3_603_000, 2048, 900);
+        let day = Day::of(&usage.hours);
+        assert_eq!(day.waited_ms[&WaitKind::WaitingForMemory], 2 * 3000 + 2000);
+        assert_eq!(day.waited_ms[&WaitKind::ReducedAdmission], 2000);
+        assert_eq!(usage.hours[0].waited_ms[&WaitKind::WaitingForMemory], 4000);
+        assert_eq!(
+            (day.measured_runs, day.reserved_mib, day.peak_mib),
+            (2, 6144, 2000)
+        );
+        assert_eq!(
+            day.describe().unwrap(),
+            "Last 24 h | queued 0.0 h: waiting for free memory 0.0 h (80%), reduced admission 0.0 h (20%) | 2 measured builds reserved 3072 MiB and peaked at 1000 MiB on average"
+        );
+        assert_eq!(Day::default().describe(), None);
+        let restored: Utilization =
+            serde_json::from_str(&serde_json::to_string(&usage).unwrap()).unwrap();
+        assert_eq!(Day::of(&restored.hours), day);
     }
     #[test]
     fn integrates_overlaps_as_one_busy_interval_and_splits_hours() {

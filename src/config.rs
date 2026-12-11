@@ -22,7 +22,9 @@ pub struct Config {
     pub memory_capacity_mib: u64,
     pub max_builds: usize,
     pub jobs: u32,
-    pub action_memory_mib: u64,
+    /// Bazel's local action memory; unset, it follows `memory_capacity_mib`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_memory_mib: Option<u64>,
     pub worker_instances: u32,
     pub managed: bool,
     pub pressure_recovery_samples: u32,
@@ -61,7 +63,7 @@ impl Default for Config {
             memory_capacity_mib: budget,
             max_builds: 2.min(cpu as usize).min((budget / 256) as usize),
             jobs: 64,
-            action_memory_mib: (budget * 2 / 3).max(256),
+            action_memory_mib: None,
             worker_instances: 2,
             managed: true,
             pressure_recovery_samples: 3,
@@ -81,15 +83,44 @@ impl Default for Config {
 impl Config {
     pub fn load(paths: &Paths) -> Result<Self> {
         match fs::read_to_string(&paths.config) {
-            Ok(text) => {
-                let config: Self =
-                    toml::from_str(&text).context("invalid bazelqueue configuration")?;
-                config.validate()?;
-                Ok(config)
-            }
+            Ok(text) => Self::parse(&text, Self::default().memory_capacity_mib, &paths.config),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
+    }
+    /// Reads a configuration file. Setup and `config show` used to write the
+    /// action memory derived from this machine's default capacity; that value
+    /// is taken as unset, so it keeps following `memory_capacity_mib`.
+    pub fn parse(text: &str, machine_capacity_mib: u64, file: &Path) -> Result<Self> {
+        let mut config: Self = toml::from_str(text).context("invalid bazelqueue configuration")?;
+        if config.action_memory_mib.is_some_and(|action| {
+            action == derived_action_memory(machine_capacity_mib)
+                || action == derived_action_memory(config.memory_capacity_mib)
+        }) {
+            config.action_memory_mib = None;
+        }
+        if let Some(problem) = config.action_memory_problem() {
+            bail!("{problem} in {}", file.display());
+        }
+        config.validate()?;
+        Ok(config)
+    }
+    pub fn action_memory_mib(&self) -> u64 {
+        self.action_memory_mib
+            .unwrap_or_else(|| derived_action_memory(self.memory_capacity_mib))
+    }
+    fn action_memory_problem(&self) -> Option<String> {
+        let action = self.action_memory_mib?;
+        if action == 0 {
+            return Some("action_memory_mib = 0 must be positive; delete the line so it follows memory_capacity_mib".into());
+        }
+        (action > self.memory_capacity_mib).then(|| {
+            format!(
+                "action_memory_mib = {action} does not fit memory_capacity_mib = {capacity}: set action_memory_mib to at most {capacity}, or to {derived} (two thirds, the default), or delete the line so it follows memory_capacity_mib",
+                capacity = self.memory_capacity_mib,
+                derived = derived_action_memory(self.memory_capacity_mib),
+            )
+        })
     }
     pub fn validate(&self) -> Result<()> {
         if !self.backend.is_absolute()
@@ -119,8 +150,8 @@ impl Config {
         {
             bail!("concurrency must fit positive CPU and at least 256 MiB per invocation");
         }
-        if self.action_memory_mib > self.memory_capacity_mib || self.action_memory_mib == 0 {
-            bail!("action memory must fit the invocation memory budget");
+        if let Some(problem) = self.action_memory_problem() {
+            bail!("{problem}");
         }
         Ok(())
     }
@@ -190,6 +221,10 @@ impl Config {
         self.validate()?;
         platform::atomic_write(&paths.config, toml::to_string_pretty(self)?.as_bytes())
     }
+}
+
+fn derived_action_memory(capacity_mib: u64) -> u64 {
+    (capacity_mib * 2 / 3).max(256).min(capacity_mib)
 }
 
 #[derive(Clone, Debug)]
@@ -281,7 +316,7 @@ mod tests {
         let small = Config {
             cpu_capacity: 2,
             memory_capacity_mib: 768,
-            action_memory_mib: 512,
+            action_memory_mib: Some(512),
             ..Config::default()
         };
         assert_eq!(small.constrained_budget().cpu, 1);
@@ -340,7 +375,7 @@ mod tests {
             Config {
                 cpu_capacity: 2048,
                 memory_capacity_mib: 1024,
-                action_memory_mib: 512,
+                action_memory_mib: Some(512),
                 max_builds: 1025,
                 ..Config::default()
             }

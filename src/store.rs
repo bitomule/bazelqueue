@@ -70,6 +70,7 @@ impl Store {
                 .ok()
                 .map(|elapsed| elapsed.as_millis() as u64),
             wait: None,
+            waited_ms: Default::default(),
         };
         self.connection.execute(
             "INSERT INTO jobs(id,data) VALUES(?1,?2)",

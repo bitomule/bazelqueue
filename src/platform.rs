@@ -565,9 +565,35 @@ pub fn process_memory(owners: &[Identity]) -> u64 {
         }
     }
     pids.iter()
-        .filter_map(|pid| system.process(*pid))
-        .map(|process| process.memory() / 1024 / 1024)
+        .filter_map(|pid| {
+            footprint_bytes(*pid).or_else(|| system.process(*pid).map(|process| process.memory()))
+        })
+        .map(|bytes| bytes / 1024 / 1024)
         .sum()
+}
+
+/// What macOS charges a process for, as Activity Monitor's Memory column shows:
+/// its dirty memory including what the compressor or swap holds, without clean
+/// file pages it could drop. Resident size misses a swapped-out Bazel server.
+fn footprint_bytes(pid: Pid) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        // SAFETY: info is a writable rusage_info_v4, the flavor requested.
+        let read = unsafe {
+            libc::proc_pid_rusage(
+                pid.as_u32() as i32,
+                libc::RUSAGE_INFO_V4,
+                (&mut info as *mut libc::rusage_info_v4).cast(),
+            )
+        };
+        (read == 0).then_some(info.ri_phys_footprint)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// CPU seconds a process tree has used: every live member's own time plus what

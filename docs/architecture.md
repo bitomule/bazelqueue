@@ -142,9 +142,13 @@ A managed build or test with history reserves an estimate: the guardian samples
 the CPU time of its Bazel server's process tree (live members plus reaped
 children, so workers, actions and tests all count) before and after the client
 runs, keyed by repository, command and the arguments that change what gets built,
-and the peak memory of that tree sampled while it runs. The estimate is 1.25 times
-the median of the latest three runs, CPU and memory measured separately; for a
-test the first of them, which pays for the cold build, is left out. A run whose
+and the peak physical footprint of that tree sampled while it runs. The estimate is
+1.25 times the median of the latest three runs, CPU and memory measured
+separately; for a test the first of them, which pays for the cold build, is left
+out. An estimate whose memory comes from the key's own runs is marked
+`measured_memory`, and the output base's LaneMemory floor no longer raises it.
+History keeps footprints under `footprint_mib`; resident-size samples of older
+versions are ignored. A run whose
 reservation the scheduler trimmed below its estimate records what it used, never
 the whole machine. A run without its own history takes the median of its repository and command. Estimated reservations are
 bounded by summed CPU and memory rather than `max_builds`. Large estimates share
@@ -210,10 +214,15 @@ same still-free memory. The configured global budget remains an independent cap,
 including the memory of live run targets, and sums each active job as the larger
 of its reservation and its measured tree. Reservations themselves stay immutable.
 
-Resident memory covers the job's child and Bazel server with their descendants.
-LaneMemory keeps the peak of the latest three builds per output base in the
-settings table, and fast-lane runs do not count. A queued build's reservation
-is raised to that peak plus a quarter, at least the fast-lane budget within its
+Resident memory covers the job's child and Bazel server with their descendants,
+each counted by its physical footprint (`ri_phys_footprint` from
+`proc_pid_rusage`): dirty memory including compressed and swapped pages, without
+clean file mappings. Resident size undercounted a swapping server tenfold; the
+e2e test `run_footprint_counts_charged_memory_of_server_descendants_not_mapped_files`
+pins it with a 512 MiB file mapping in the server and 128 MiB written by a
+grandchild. LaneMemory keeps the peak of the latest three builds per output base in the
+settings table (`footprint_peaks_mib`), and fast-lane runs do not count. A queued
+build without its own measured memory estimate is raised to that peak plus a quarter, at least the fast-lane budget within its
 max_builds share, capped by what admission could grant. A start takes from
 headroom only what its live server has not already taken. A build that does not
 fit real headroom waits. Only with no metered job holding
@@ -236,6 +245,12 @@ restart gaps, sample gaps above five seconds and clock jumps are unknown. New
 snapshot fields have serde defaults for compatible protocol-v1 upgrades.
 An accepted UTC watermark is persisted so clock rewinds cannot count an interval
 twice. Rejected forward jumps do not advance that watermark or prune history.
+Each observation carries how many queued jobs each `WaitKind` holds; an hour sums
+count times interval into `waited_ms`, so overlapping waits add up as job time.
+When LaneMemory sees a measured build end, the hour records its reservation and
+its peak footprint. Per job, `Job::judge_wait` stamps `Wait::since_ms` when the
+kind changes and moves the elapsed time into `Job::waited_ms` when the kind
+changes or the job leaves the queue.
 
 Native info discovers actual output-base lanes before execution. Busy native
 servers yield preparation capacity rather than monopolizing the queue. Opaque

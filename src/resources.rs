@@ -307,6 +307,8 @@ const LANES: usize = 512;
 
 #[derive(Serialize, Deserialize)]
 struct LaneRuns {
+    /// Peak footprints; resident-size peaks of older versions are dropped.
+    #[serde(default, rename = "footprint_peaks_mib")]
     peaks_mib: Vec<u64>,
     finished: u64,
 }
@@ -322,16 +324,20 @@ pub struct LaneMemory {
 
 impl LaneMemory {
     /// Folds one reading of every running build; one missing from it has ended.
-    /// Returns whether a finished run changed what must be persisted.
-    pub fn observe(&mut self, readings: impl IntoIterator<Item = (String, String, u64)>) -> bool {
+    /// Returns the measured runs that ended, with their peak, to be persisted.
+    pub fn observe(
+        &mut self,
+        readings: impl IntoIterator<Item = (String, String, u64)>,
+    ) -> Vec<(String, u64)> {
         let mut running = std::collections::HashMap::new();
         for (id, lane, resident) in readings {
             let peak = self.running.remove(&id).map_or(0, |(_, peak)| peak);
             running.insert(id, (lane, peak.max(resident)));
         }
         let ended = std::mem::replace(&mut self.running, running);
-        let changed = ended.values().any(|(_, peak)| *peak > 0);
-        for (lane, peak) in ended.into_values().filter(|(_, peak)| *peak > 0) {
+        let mut measured = Vec::new();
+        for (id, (lane, peak)) in ended.into_iter().filter(|(_, (_, peak))| *peak > 0) {
+            measured.push((id, peak));
             self.finished += 1;
             let runs = self.lanes.entry(lane).or_insert(LaneRuns {
                 peaks_mib: Vec::new(),
@@ -352,7 +358,7 @@ impl LaneMemory {
                 .expect("lanes is not empty");
             self.lanes.remove(&oldest);
         }
-        changed
+        measured
     }
 
     /// What a new build in this lane should reserve: its recent peak plus a quarter.
@@ -410,6 +416,7 @@ mod tests {
             stall: None,
             queued_at_ms: None,
             wait: None,
+            waited_ms: Default::default(),
         }
     }
     #[test]
@@ -692,11 +699,11 @@ mod tests {
     #[test]
     fn a_build_leaves_its_peak_for_the_next_one_in_that_output_base() {
         let mut lanes = LaneMemory::default();
-        assert!(!lanes.observe([reading("a", 900)]));
-        assert!(!lanes.observe([reading("a", 2000)]));
-        assert!(!lanes.observe([reading("a", 1200)]));
+        assert!(lanes.observe([reading("a", 900)]).is_empty());
+        assert!(lanes.observe([reading("a", 2000)]).is_empty());
+        assert!(lanes.observe([reading("a", 1200)]).is_empty());
         assert_eq!(lanes.needed_mib("base"), None);
-        assert!(lanes.observe([]));
+        assert_eq!(lanes.observe([]), vec![("a".to_owned(), 2000)]);
         assert_eq!(lanes.needed_mib("base"), Some(2500));
         assert_eq!(lanes.needed_mib("other"), None);
         let restored: LaneMemory =
@@ -713,10 +720,16 @@ mod tests {
         assert_eq!(lanes.needed_mib("base"), Some(1250));
     }
     #[test]
+    fn resident_peaks_of_an_older_version_are_not_reused() {
+        let old = r#"{"lanes":{"base":{"peaks_mib":[14],"finished":1}},"finished":1}"#;
+        let lanes: LaneMemory = serde_json::from_str(old).unwrap();
+        assert_eq!(lanes.needed_mib("base"), None);
+    }
+    #[test]
     fn a_build_never_measured_leaves_no_peak() {
         let mut lanes = LaneMemory::default();
         lanes.observe([reading("a", 0)]);
-        assert!(!lanes.observe([]));
+        assert!(lanes.observe([]).is_empty());
         assert_eq!(lanes.needed_mib("base"), None);
     }
 }
