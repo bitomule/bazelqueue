@@ -1203,22 +1203,31 @@ fn action_memory_written_by_setup_follows_a_lowered_memory_capacity() {
     }
 }
 
+fn assert_action_memory_advice(harness: &Harness, command: &[&str]) {
+    let output = harness.command().args(command).output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{command:?}");
+    assert!(
+        error.contains(&format!(
+            "action_memory_mib = 5000 does not fit memory_capacity_mib = 4096: set action_memory_mib to at most 4096, or to 2730 (two thirds, the default), or delete the line so it follows memory_capacity_mib in {}",
+            harness.paths.config.display()
+        )),
+        "{command:?}: {error}"
+    );
+}
+
 #[test]
 fn an_action_memory_set_by_hand_that_no_longer_fits_says_what_to_set_and_where() {
     let harness = Harness::new(1);
     configure(&harness, 4096, 5000);
-    for command in [&["config", "show"][..], &["doctor"]] {
-        let output = harness.command().args(command).output().unwrap();
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{command:?}");
-        assert!(
-            error.contains(&format!(
-                "action_memory_mib = 5000 does not fit memory_capacity_mib = 4096: set action_memory_mib to at most 4096, or to 2730 (two thirds, the default), or delete the line so it follows memory_capacity_mib in {}",
-                harness.paths.config.display()
-            )),
-            "{command:?}: {error}"
-        );
-    }
+    assert_action_memory_advice(&harness, &["config", "show"]);
+}
+
+#[test]
+fn doctor_warns_of_an_action_memory_that_no_longer_fits_before_a_build_fails() {
+    let harness = Harness::new(1);
+    configure(&harness, 4096, 5000);
+    assert_action_memory_advice(&harness, &["doctor"]);
 }
 
 #[test]
