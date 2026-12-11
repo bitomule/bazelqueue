@@ -307,6 +307,8 @@ const LANES: usize = 512;
 
 #[derive(Serialize, Deserialize)]
 struct LaneRuns {
+    /// Peak footprints; resident-size peaks of older versions are dropped.
+    #[serde(default, rename = "footprint_peaks_mib")]
     peaks_mib: Vec<u64>,
     finished: u64,
 }
@@ -711,6 +713,12 @@ mod tests {
         }
         lanes.observe([]);
         assert_eq!(lanes.needed_mib("base"), Some(1250));
+    }
+    #[test]
+    fn resident_peaks_of_an_older_version_are_not_reused() {
+        let old = r#"{"lanes":{"base":{"peaks_mib":[14],"finished":1}},"finished":1}"#;
+        let lanes: LaneMemory = serde_json::from_str(old).unwrap();
+        assert_eq!(lanes.needed_mib("base"), None);
     }
     #[test]
     fn a_build_never_measured_leaves_no_peak() {

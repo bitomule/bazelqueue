@@ -140,6 +140,11 @@ pub fn raise_to_measured(
             && job.metered()
             && !job.request.budget.exclusive
             && job.request.command != "exec"
+            && !job
+                .request
+                .budget
+                .estimate
+                .is_some_and(|estimate| estimate.measured_memory)
     }) {
         let floor = measured(&job.request.lane)
             .map_or(unmeasured, |peak| peak.max(unmeasured))
@@ -1209,6 +1214,29 @@ mod tests {
         );
     }
     #[test]
+    fn a_target_sized_by_its_own_peak_keeps_it_after_a_larger_build_in_its_worktree() {
+        let mut jobs = vec![job(1, "a", 1, false, "queued")];
+        jobs[0].request.budget.memory_mib = 700;
+        jobs[0].request.budget.estimate = Some(crate::protocol::Estimate {
+            cpu: 1,
+            memory_mib: 700,
+            measured_memory: true,
+        });
+        raise_to_measured(&mut jobs, &config(), &capacity(), |_| Some(1400));
+        assert_eq!(jobs[0].request.budget.memory_mib, 700);
+        jobs[0].request.budget.estimate =
+            jobs[0]
+                .request
+                .budget
+                .estimate
+                .map(|estimate| crate::protocol::Estimate {
+                    measured_memory: false,
+                    ..estimate
+                });
+        raise_to_measured(&mut jobs, &config(), &capacity(), |_| Some(1400));
+        assert_eq!(jobs[0].request.budget.memory_mib, 1400);
+    }
+    #[test]
     fn opaque_and_running_reservations_are_never_raised() {
         let mut jobs = vec![
             job(1, "a", 1, true, "queued"),
@@ -1414,6 +1442,7 @@ mod tests {
         job.request.budget.estimate = Some(crate::protocol::Estimate {
             cpu,
             memory_mib: job.request.budget.memory_mib,
+            measured_memory: false,
         });
         job
     }
@@ -1460,6 +1489,7 @@ mod tests {
             estimate: Some(crate::protocol::Estimate {
                 cpu: 2,
                 memory_mib: 2730,
+                measured_memory: false,
             }),
         };
         allocate_queued(&mut jobs, &config, &capacity());

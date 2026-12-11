@@ -58,6 +58,10 @@ pub struct Budget {
 pub struct Estimate {
     pub cpu: u32,
     pub memory_mib: u64,
+    /// The memory comes from this invocation's own measured peaks, so nothing
+    /// measured elsewhere in its output base raises it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measured_memory: bool,
 }
 
 /// Who goes first when the queue has a free slot. Declaration order is queue order.
