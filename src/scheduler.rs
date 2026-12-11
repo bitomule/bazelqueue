@@ -620,7 +620,7 @@ mod tests {
             cpu_capacity: 8,
             memory_capacity_mib: 2048,
             max_builds: 2,
-            action_memory_mib: 1024,
+            action_memory_mib: Some(1024),
             ..Config::default()
         }
     }
@@ -823,7 +823,7 @@ mod tests {
             cpu_capacity: 6,
             memory_capacity_mib: 8192,
             max_builds: 1,
-            action_memory_mib: 6144,
+            action_memory_mib: Some(6144),
             worker_instances: 2,
             ..Config::default()
         }
@@ -1436,7 +1436,7 @@ mod tests {
             cpu_capacity: 8,
             memory_capacity_mib: 9216,
             max_builds: 1,
-            action_memory_mib: 6144,
+            action_memory_mib: Some(6144),
             ..Config::default()
         }
     }

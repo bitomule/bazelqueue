@@ -247,7 +247,7 @@ pub fn arguments(
         return args;
     }
     let jobs = numeric_limit(invocation, "--jobs", u64::from(config.jobs));
-    let memory = config.action_memory_mib.min(budget.memory_mib * 2 / 3);
+    let memory = config.action_memory_mib().min(budget.memory_mib * 2 / 3);
     let policy = format!(
         "flag_policies {{flag_name:'jobs' set_value {{flag_value:'{jobs}' behavior:FINAL_VALUE_IGNORE_OVERRIDES}}}} flag_policies {{flag_name:'local_resources' set_value {{flag_value:'cpu={cpu}' flag_value:'memory={memory}' behavior:APPEND}}}} flag_policies {{flag_name:'worker_max_instances' set_value {{flag_value:'={workers}' behavior:FINAL_VALUE_IGNORE_OVERRIDES}}}} flag_policies {{flag_name:'worker_max_multiplex_instances' set_value {{flag_value:'={workers}' behavior:FINAL_VALUE_IGNORE_OVERRIDES}}}} flag_policies {{flag_name:'local_test_jobs' commands:'test' set_value {{flag_value:'{tests}' behavior:FINAL_VALUE_IGNORE_OVERRIDES}}}}",
         cpu = budget.cpu,

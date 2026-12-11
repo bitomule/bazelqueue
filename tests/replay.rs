@@ -44,7 +44,7 @@ fn config() -> Config {
         memory_capacity_mib: 11_264,
         max_builds: 2,
         fast_lane_slots: 2,
-        action_memory_mib: 6144,
+        action_memory_mib: Some(6144),
         worker_instances: 2,
         ..Config::default()
     }

@@ -91,7 +91,7 @@ impl Harness {
             backend: PathBuf::from(env!("CARGO_BIN_EXE_fixture-backend")),
             cpu_capacity: 8,
             memory_capacity_mib: 4096,
-            action_memory_mib: 2048,
+            action_memory_mib: Some(2048),
             max_builds: parallel,
             pressure_recovery_samples: 1,
             ..Config::default()
@@ -1003,7 +1003,7 @@ fn lowering_limits_preserves_active_budget_and_reprofiles_waiters() {
     let mut config = Config::load(&harness.paths).unwrap();
     config.cpu_capacity = 4;
     config.memory_capacity_mib = 2048;
-    config.action_memory_mib = 1024;
+    config.action_memory_mib = Some(1024);
     config.save(&harness.paths).unwrap();
     let snapshot = harness.wait(|s| {
         s.cpu_capacity == 4
@@ -1171,6 +1171,54 @@ fn assert_upgraded(mut harness: Harness, previous: Snapshot) {
     let mut admitted = Harness::accepted(&build);
     admitted.write_all(b"F").unwrap();
     assert!(harness.children[0].wait().unwrap().success());
+}
+
+fn configure(harness: &Harness, memory_capacity_mib: u64, action_memory_mib: u64) {
+    fs::write(
+        &harness.paths.config,
+        format!(
+            "backend = {:?}\nmemory_capacity_mib = {memory_capacity_mib}\naction_memory_mib = {action_memory_mib}\n",
+            env!("CARGO_BIN_EXE_fixture-backend")
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn action_memory_written_by_setup_follows_a_lowered_memory_capacity() {
+    let harness = Harness::new(1);
+    let written_by_setup = (Config::default().memory_capacity_mib * 2 / 3).max(256);
+    for lowered in [written_by_setup - 1, written_by_setup / 2] {
+        configure(&harness, lowered, written_by_setup);
+        let show = harness.command().args(["config", "show"]).output().unwrap();
+        let text = String::from_utf8_lossy(&show.stdout);
+        assert!(show.status.success(), "{show:?}");
+        assert!(
+            text.contains(&format!(
+                "# action_memory_mib = {} follows memory_capacity_mib",
+                lowered * 2 / 3
+            )),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn an_action_memory_set_by_hand_that_no_longer_fits_says_what_to_set_and_where() {
+    let harness = Harness::new(1);
+    configure(&harness, 4096, 5000);
+    for command in [&["config", "show"][..], &["doctor"]] {
+        let output = harness.command().args(command).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{command:?}");
+        assert!(
+            error.contains(&format!(
+                "action_memory_mib = 5000 does not fit memory_capacity_mib = 4096: set action_memory_mib to at most 4096, or to 2730 (two thirds, the default), or delete the line so it follows memory_capacity_mib in {}",
+                harness.paths.config.display()
+            )),
+            "{command:?}: {error}"
+        );
+    }
 }
 
 #[test]

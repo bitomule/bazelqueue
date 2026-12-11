@@ -1394,7 +1394,7 @@ mod tests {
         let config = Config {
             cpu_capacity: 8,
             memory_capacity_mib: 8192,
-            action_memory_mib: 2048,
+            action_memory_mib: Some(2048),
             max_builds: 2,
             hooks: vec![Hook {
                 program: "/usr/bin/true".into(),
