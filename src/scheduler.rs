@@ -375,11 +375,10 @@ impl Rules<'_> {
 
     fn fits(&self, budget: &Budget, load: &Load) -> bool {
         let (cpu, memory_limit_mib) = self.limits(budget, load);
-        !load.exclusive
-            && !(budget.exclusive && load.jobs > 0)
-            && !(budget.estimate.is_none() && load.slots >= self.max_builds)
-            && budget.cpu <= cpu
-            && load.memory_mib.saturating_add(budget.memory_mib) <= memory_limit_mib
+        let machine_shared = !load.exclusive && (!budget.exclusive || load.jobs == 0);
+        let slot_free = budget.estimate.is_some() || load.slots < self.max_builds;
+        let memory_fits = load.memory_mib.saturating_add(budget.memory_mib) <= memory_limit_mib;
+        machine_shared && slot_free && budget.cpu <= cpu && memory_fits
     }
 }
 
