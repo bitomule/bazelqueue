@@ -86,8 +86,10 @@ consumed-output version must pass all busy/quarantine/idleness checks.
 
 Formatting and Clippy run inside the Bazel build, not through the Cargo on the
 machine. `MODULE.bazel` pins Rust 1.96.0 (the `rust-version` and the toolchain CI
-used to install), and `.bazelrc` attaches rules_rust's `rust_clippy_aspect`
-(`-D warnings`) and `rustfmt_aspect` to every build. `bazel build //...` (`make lint`)
+used to install), and `lint.bazelrc`, which `.bazelrc` imports with `try-import`, attaches
+rules_rust's `rust_clippy_aspect` (`-D warnings`) and `rustfmt_aspect` to every
+build of this workspace. The isolated workspaces the contract tests create load
+`.bazelrc` without that file, so they never need rules_rust. `bazel build //...` (`make lint`)
 therefore fails locally on the lints and formatting the CI sees, whatever Rust the
 machine has. The `rust_*` targets in `BUILD.bazel` exist for these checks; the
 test executables still come from Cargo as described below. `make fmt` rewrites the

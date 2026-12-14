@@ -1,10 +1,7 @@
 build --incompatible_autoload_externally=
 build --repo_contents_cache=
 build --symlink_prefix=.build/bazel-
-build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
-build --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
-build --output_groups=+clippy_checks,+rustfmt_checks
-build --@rules_rust//rust/settings:clippy_flags=-D,warnings
+try-import %workspace%/lint.bazelrc
 test --test_env=PATH
 test --test_env=CARGO_HOME
 test --test_env=RUSTUP_HOME

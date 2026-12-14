@@ -2,12 +2,12 @@ version: 1
 checks:
   lint:
     uses: bazel/build
-    paths: ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "BUILD.bazel", "MODULE.bazel", "MODULE.bazel.lock", ".bazelrc", ".bazelversion"]
+    paths: ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "BUILD.bazel", "MODULE.bazel", "MODULE.bazel.lock", ".bazelrc", "lint.bazelrc", ".bazelversion"]
     with:
       target: "//..."
   unit:
     uses: bazel/test
-    paths: ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "BUILD.bazel", "validation.bzl", "MODULE.bazel", "MODULE.bazel.lock", "Makefile", ".cargo/**", ".bazelrc", ".bazelignore", ".bazelversion"]
+    paths: ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "BUILD.bazel", "validation.bzl", "MODULE.bazel", "MODULE.bazel.lock", "Makefile", ".cargo/**", ".bazelrc", "lint.bazelrc", ".bazelignore", ".bazelversion"]
     with:
       targets: ["//:unit", "//:e2e", "//:terminal"]
   ownership:
