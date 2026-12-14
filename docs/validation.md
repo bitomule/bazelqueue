@@ -84,6 +84,15 @@ server finishes, and the queue correctly continues accounting for that client.
 The negative ablation with an unread pipe must fail successor admission; the
 consumed-output version must pass all busy/quarantine/idleness checks.
 
+Formatting and Clippy run inside the Bazel build, not through the Cargo on the
+machine. `MODULE.bazel` pins Rust 1.96.0 (the `rust-version` and the toolchain CI
+used to install), and `.bazelrc` attaches rules_rust's `rust_clippy_aspect`
+(`-D warnings`) and `rustfmt_aspect` to every build. `bazel build //...` (`make lint`)
+therefore fails locally on the lints and formatting the CI sees, whatever Rust the
+machine has. The `rust_*` targets in `BUILD.bazel` exist for these checks; the
+test executables still come from Cargo as described below. `make fmt` rewrites the
+formatting with Cargo's rustfmt.
+
 The current `make unit`, `make e2e`, `make contract` and `make terminal` entry
 points execute Bazel test targets. Their development-only Rust adapter compiles
 Cargo test executables and runs them directly; it never invokes `cargo test`.

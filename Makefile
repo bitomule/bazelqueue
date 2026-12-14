@@ -7,9 +7,9 @@ build:
 release:
 	cargo build --release --locked --bin bazelqueue
 fmt:
-	cargo fmt --all -- --check
+	cargo fmt --all
 lint:
-	cargo clippy --all-targets --all-features --locked -- -D warnings
+	$(BAZEL) $(BAZEL_STARTUP_FLAGS) build //...
 unit:
 	$(BAZEL_TEST) //:unit
 e2e:
@@ -23,7 +23,7 @@ terminal:
 package-check:
 	test -n "$(ARCHIVE)" -a -n "$(VERSION)"
 	$(BAZEL_TEST) //:package --test_env=BAZELQUEUE_TEST_ARCHIVE=$(abspath $(ARCHIVE)) --test_env=BAZELQUEUE_TEST_VERSION=$(VERSION)
-all: fmt lint
+all: lint
 	$(BAZEL_TEST) //:validation
 install: release
 	./target/release/bazelqueue setup

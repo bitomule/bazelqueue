@@ -1,4 +1,70 @@
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load(":validation.bzl", "validation_test")
+
+FIXTURES = ["--cfg=feature=\"test-fixtures\""]
+BINARIES = {
+    "CARGO_BIN_EXE_bazelqueue": "bazelqueue",
+    "CARGO_BIN_EXE_fixture-backend": "fixture-backend",
+    "CARGO_TARGET_TMPDIR": "tmp",
+}
+
+rust_library(
+    name = "bazelqueue_lib",
+    srcs = glob(["src/**/*.rs"], exclude = ["src/main.rs"]),
+    compile_data = glob(["packaging/**"]),
+    crate_name = "bazelqueue",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {"CARGO_PKG_VERSION": "0"},
+    rustc_flags = FIXTURES,
+    deps = all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "bazelqueue",
+    srcs = ["src/main.rs"],
+    compile_data = glob(["packaging/**"]),
+    edition = "2024",
+    deps = [":bazelqueue_lib"] + all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "fixture-backend",
+    srcs = ["tests/fixtures/backend.rs"],
+    edition = "2024",
+    rustc_flags = FIXTURES,
+    deps = [":bazelqueue_lib"] + all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "validation-driver",
+    srcs = ["tests/fixtures/validation_driver.rs"],
+    edition = "2024",
+    rustc_flags = FIXTURES,
+    deps = [":bazelqueue_lib"] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "lib_tests",
+    crate = ":bazelqueue_lib",
+    tags = ["manual-run"],
+    deps = all_crate_deps(normal_dev = True),
+)
+
+[
+    rust_test(
+        name = "test_" + name,
+        srcs = ["tests/%s.rs" % name] + glob(["tests/common/**/*.rs"]),
+        crate_root = "tests/%s.rs" % name,
+        edition = "2024",
+        rustc_env = BINARIES,
+        rustc_flags = FIXTURES,
+        tags = ["manual-run"],
+        deps = [":bazelqueue_lib"] + all_crate_deps(normal = True, normal_dev = True),
+    )
+    for name in ["e2e", "install_transactions", "replay"]
+]
 
 filegroup(
     name = "validation_sources",

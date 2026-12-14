@@ -1,11 +1,10 @@
 version: 1
 checks:
-  fmt:
-    uses: cargo/fmt
-    paths: ["src/**/*.rs", "tests/**/*.rs"]
-  clippy:
-    uses: cargo/clippy
-    paths: ["src/**", "tests/**", "Cargo.toml", "Cargo.lock"]
+  lint:
+    uses: bazel/build
+    paths: ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "BUILD.bazel", "MODULE.bazel", "MODULE.bazel.lock", ".bazelrc", ".bazelversion"]
+    with:
+      target: "//..."
   unit:
     uses: bazel/test
     paths: ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "BUILD.bazel", "validation.bzl", "MODULE.bazel", "MODULE.bazel.lock", "Makefile", ".cargo/**", ".bazelrc", ".bazelignore", ".bazelversion"]

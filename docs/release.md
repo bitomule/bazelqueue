@@ -40,7 +40,7 @@ exported to CI. Only ARM64 macOS is published in this release.
 
 ## Validation before publication
 
-`make all` runs formatting and Clippy, then the unit, process/installation and
+`make all` runs formatting and Clippy through the pinned Bazel Rust toolchain, then the unit, process/installation and
 PTY suites through Bazel. Cargo compiles their executables with `cargo build
 --tests`; it does not execute tests. The native contract matrix also executes
 through Bazel on 8.4.2 and 9.2.0. A locked production release build is a separate
