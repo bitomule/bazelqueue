@@ -1,0 +1,4 @@
+build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
+build --output_groups=+clippy_checks,+rustfmt_checks
+build --@rules_rust//rust/settings:clippy_flags=-D,warnings

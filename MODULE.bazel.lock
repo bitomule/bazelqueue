@@ -221,8 +221,8 @@
         "bzlTransitiveDigest": "TBmNrkM525/d0ELiD7X48V8exkvkAczBL6bXdhLif8Y=",
         "usagesDigest": "+9dcI9HOTEYUIuUldWhtHrv8mx+zLkG82e/dy2qxVI4=",
         "recordedFileInputs": {
-          "@@//Cargo.lock": "ddd57e86f4fdaf9503df4d966a15c48d3abb560b2524ed7c2d2dba62f06180b1",
-          "@@//Cargo.toml": "8cc53e8acd6eb93f238aef03cb71610dadeda417b755e05cf94bd25036c52bf7"
+          "@@//Cargo.lock": "59dff7775a92317732ca66dc8d46d36d01767816c7335d2ec35ce0a1eb6d3eab",
+          "@@//Cargo.toml": "c1a693a47884e8cf2988c040620da6ba816a3acc04d96b0d58a9d35700050ee4"
         },
         "recordedDirentsInputs": {},
         "envVariables": {
