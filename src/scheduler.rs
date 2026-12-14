@@ -729,6 +729,8 @@ pub fn waiting(
             },
             limited("reduced admission"),
         )
+    } else if capacity.fresh_mib(job) > capacity.new_memory_mib {
+        (WaitKind::WaitingForMemory, "waiting for free memory".into())
     } else if let Some(Hold::DoesNotFit {
         cpu,
         memory_mib,
@@ -752,8 +754,6 @@ pub fn waiting(
             WaitKind::Reserved,
             format!("held for {id}, which needs {cpu} CPU / {memory_mib} MiB"),
         )
-    } else if capacity.fresh_mib(job) > capacity.new_memory_mib {
-        (WaitKind::WaitingForMemory, "waiting for free memory".into())
     } else {
         (WaitKind::Capacity, limited("resource capacity"))
     }
