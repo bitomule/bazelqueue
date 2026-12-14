@@ -1171,6 +1171,8 @@ pub async fn run(paths: Paths) -> Result<()> {
                     .saturating_sub(crate::resources::promised_growth(&jobs, &resident)),
                 resident_mib: resident.clone(),
                 reason: monitor.signals.reason.clone(),
+                now_ms: unix_ms(),
+                limit: monitor.signals.limit,
             };
             let connected = |job: &&Job| {
                 job.state != "queued"
@@ -1179,7 +1181,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                             .get(&job.request.id)
                             .is_none_or(|time| tokio::time::Instant::now() >= *time))
             };
-            let now_ms = unix_ms();
+            let now_ms = capacity.now_ms;
             let candidates: Vec<_> = jobs.iter().filter(connected).cloned().collect();
             for sequence in scheduler::fast_lane(&candidates, &config, &capacity) {
                 let job = jobs
@@ -1240,12 +1242,13 @@ pub async fn run(paths: Paths) -> Result<()> {
             let candidates: Vec<_> = jobs.iter().filter(connected).cloned().collect();
             let grants = scheduler::grants(&candidates, &config, &capacity);
             record_passes(&store, &mut jobs, &grants.overtaken)?;
-            for sequence in grants.chosen {
+            for sequence in &grants.chosen {
                 let job = jobs
                     .iter_mut()
-                    .find(|job| job.sequence == sequence)
+                    .find(|job| job.sequence == *sequence)
                     .expect("scheduler returned an existing sequence");
                 job.judge_wait(None, now_ms);
+                job.started_at_ms = Some(now_ms);
                 job.state = if job.request.prepared {
                     "starting"
                 } else {
@@ -1271,9 +1274,10 @@ pub async fn run(paths: Paths) -> Result<()> {
             let mut held_by = std::collections::BTreeMap::new();
             for job in waiting.iter() {
                 let position = scheduler::queue_position(&jobs, job);
-                let (kind, reason) = scheduler::waiting(job, &jobs, &capacity);
+                let (kind, reason) =
+                    scheduler::waiting(job, &jobs, &capacity, grants.holds.get(&job.sequence));
                 *held_by.entry(kind).or_insert(0) += 1;
-                let notice = (position, reason.to_owned());
+                let notice = (position, reason.clone());
                 if notices.get(&job.request.id) != Some(&notice)
                     && let Some((_, reply)) = sessions.get(&job.request.id)
                 {
@@ -1289,7 +1293,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                 let wait = protocol::Wait {
                     position,
                     kind,
-                    reason: reason.to_owned(),
+                    reason,
                     since_ms: 0,
                 };
                 let mut waiting = (*job).clone();
@@ -1902,6 +1906,7 @@ mod tests {
                     workspace: "workspace".into(),
                     fast_lane: false,
                     predicted_cheap: false,
+                    predicted_wall_ms: None,
                 })
                 .unwrap();
             job.state = state.into();

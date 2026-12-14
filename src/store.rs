@@ -69,6 +69,7 @@ impl Store {
                 .duration_since(UNIX_EPOCH)
                 .ok()
                 .map(|elapsed| elapsed.as_millis() as u64),
+            started_at_ms: None,
             wait: None,
             waited_ms: Default::default(),
         };

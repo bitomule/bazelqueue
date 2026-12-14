@@ -156,11 +156,24 @@ the remaining machine with other waiting lanes; a lone invocation can use the
 wide profile. CPU division assigns the remainder rather than losing a core.
 Admission goes by priority (`Request::priority`: high, normal, low) and then first
 come first served among available lanes, and a job that does
-not fit does not stop the ones behind it: those that fit start, and `Job::passed`
-counts them. After four passes nothing starts ahead of that job until it does, so
-large and opaque work cannot starve. Durations are too unreliable to reserve its
-start as EASY backfilling does, so the bound is a count. A job whose workspace is
-busy neither blocks nor counts. `waiting_order` is the one place that orders the queue. Priority only reorders it:
+not fit does not stop the ones behind it. The first such job gets a reservation,
+as EASY backfilling gives the head of the queue: `Reservation` finds the moment
+enough running work is expected to end for it (its shadow time) and what will
+still run then. A later job that fits now starts if it still fits beside the
+reserved one at that moment, or if `Request::predicted_wall_ms` (twice the
+longest of its latest runs) ends before it. Neither delays the reserved job and
+neither counts against it. A later job without a prediction may still pass it
+four times, counted in `Job::passed`; then it waits as "held for ID".
+A running job that was already running when the reserved job arrived is expected
+to run at least as long again as it has so far (process lifetimes have that
+heavy tail); one that started later keeps its prediction and, once past it, is
+expected to end now. So only the work that was there first can push the shadow
+time back, and the reserved job starts after that work and the finite set of
+jobs admitted before it, however many small jobs keep arriving. A mistaken
+prediction delays it by the overrun and never stops the queue. Time comes from
+`Capacity::now_ms`; `Job::started_at_ms` is stamped at each grant. Measurements
+and sources are in [admission measurements](admission-measurements.md#whole-machine-job-held-the-queue-15-december-2026).
+A job whose workspace is busy neither blocks nor counts. `waiting_order` is the one place that orders the queue. Priority only reorders it:
 it never raises a pressure limit, cuts a running job or changes a reservation, and
 there is no aging, so `low` can wait while higher work keeps arriving. Old guardians
 and stored jobs have no priority and read as `normal`.

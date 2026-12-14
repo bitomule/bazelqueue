@@ -75,6 +75,7 @@ fn request(run: &Run, sequence: u64, cheap: bool, predicted: bool) -> Request {
         fast_lane: run.test,
         predicted_cheap: predicted,
         priority: Priority::Normal,
+        predicted_wall_ms: None,
     }
 }
 
@@ -94,6 +95,7 @@ fn job(sequence: u64, request: Request, state: &str) -> Job {
         progress: None,
         stall: None,
         queued_at_ms: None,
+        started_at_ms: None,
         wait: None,
         waited_ms: Default::default(),
     }
@@ -180,11 +182,14 @@ pub fn replay(history: &[Run], scenario: Scenario) -> Outcome {
             let usage = Usage::walls(walls.get(&run.key).map_or(&[], Vec::as_slice));
             let cheap = run.ran <= 20.0;
             let predicted = scenario.improved && usage.predicts_cheap();
-            jobs.push(job(
+            let mut queued = job(
                 sequence,
                 request(&run, sequence, cheap, predicted),
                 "queued",
-            ));
+            );
+            queued.request.predicted_wall_ms = usage.predicted_wall_ms();
+            queued.queued_at_ms = Some(millis(now));
+            jobs.push(queued);
             registered_at.insert(sequence, run.registered);
             spec.insert(sequence, run);
         }
@@ -216,6 +221,8 @@ pub fn replay(history: &[Run], scenario: Scenario) -> Outcome {
                 new_memory_mib: scenario.headroom_mib,
                 resident_mib: resident,
                 reason: None,
+                now_ms: millis(now),
+                limit: None,
             };
             let mut progressed = false;
             let open = scenario.improved || pressure == Pressure::Normal;
@@ -259,6 +266,7 @@ pub fn replay(history: &[Run], scenario: Scenario) -> Outcome {
                     .unwrap();
                 job.request.prepared = true;
                 job.state = "running".into();
+                job.started_at_ms = Some(millis(now));
                 started.insert(sequence, now);
                 finish.insert(sequence, now + spec[&sequence].ran);
                 progressed = true;
@@ -269,6 +277,10 @@ pub fn replay(history: &[Run], scenario: Scenario) -> Outcome {
         }
     }
     Outcome { waits, cheap_waits }
+}
+
+fn millis(seconds: f64) -> u64 {
+    (seconds * 1000.0) as u64
 }
 
 pub fn median(values: &[f64]) -> f64 {

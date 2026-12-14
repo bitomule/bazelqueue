@@ -2,6 +2,7 @@
 use crate::{
     config::Config,
     protocol::{Admission, Budget, FastLane, Job, Request, WaitKind},
+    resources::Limit,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,8 +15,7 @@ pub enum Pressure {
     Held,
 }
 
-/// How many later jobs may start ahead of one that does not fit. Bazel gives no
-/// reliable durations to reserve its start with, so the bound is a count.
+/// How many later jobs of unknown duration may start ahead of one that does not fit.
 const MAX_PASSES: u32 = 4;
 
 pub fn admission_budget(config: &Config, pressure: Pressure) -> Budget {
@@ -92,6 +92,9 @@ pub struct Capacity {
     /// Measured memory of each job, server and children included.
     pub resident_mib: std::collections::HashMap<String, u64>,
     pub reason: Option<String>,
+    /// Unix milliseconds the decision is made at; never read from a clock here.
+    pub now_ms: u64,
+    pub limit: Option<Limit>,
 }
 
 impl Capacity {
@@ -287,11 +290,167 @@ fn fair_shares(mut total: u64, demands: &[u64]) -> Vec<u64> {
     result
 }
 
+/// What keeps a job that the queue considered and did not start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hold {
+    DoesNotFit {
+        cpu: u32,
+        memory_mib: u64,
+        free_cpu: u32,
+        free_memory_mib: u64,
+    },
+    /// It fits, but starting it could delay this earlier job that does not.
+    Reserved {
+        id: String,
+        cpu: u32,
+        memory_mib: u64,
+    },
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Grants {
     pub chosen: Vec<u64>,
     /// One entry per job that started ahead of this one.
     pub overtaken: Vec<u64>,
+    pub holds: std::collections::BTreeMap<u64, Hold>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Load {
+    cpu: u32,
+    memory_mib: u64,
+    /// Builds without an estimate, which `max_builds` bounds.
+    slots: usize,
+    jobs: usize,
+    exclusive: bool,
+}
+
+impl Load {
+    fn of<'a>(jobs: impl IntoIterator<Item = &'a Job>, capacity: &Capacity) -> Self {
+        let mut load = Self {
+            memory_mib: capacity.run_memory_mib,
+            ..Self::default()
+        };
+        for job in jobs {
+            load.add(job, capacity.occupied_mib(job));
+        }
+        load
+    }
+
+    fn add(&mut self, job: &Job, memory_mib: u64) {
+        self.cpu += job.request.budget.cpu;
+        self.memory_mib = self.memory_mib.saturating_add(memory_mib);
+        self.slots += usize::from(job.request.budget.estimate.is_none());
+        self.jobs += 1;
+        self.exclusive |= job.request.budget.exclusive;
+    }
+}
+
+struct Rules<'a> {
+    config: &'a Config,
+    pressure: Pressure,
+    memory_limit_mib: u64,
+    max_builds: usize,
+}
+
+impl Rules<'_> {
+    fn limits(&self, budget: &Budget, load: &Load) -> (u32, u64) {
+        if budget.exclusive {
+            (
+                self.config.cpu_capacity.saturating_sub(load.cpu),
+                self.config.memory_capacity_mib,
+            )
+        } else {
+            (
+                free_cpu(self.config, self.pressure, load.cpu),
+                self.memory_limit_mib,
+            )
+        }
+    }
+
+    fn free(&self, budget: &Budget, load: &Load) -> (u32, u64) {
+        let (cpu, memory_limit_mib) = self.limits(budget, load);
+        (cpu, memory_limit_mib.saturating_sub(load.memory_mib))
+    }
+
+    fn fits(&self, budget: &Budget, load: &Load) -> bool {
+        let (cpu, memory_limit_mib) = self.limits(budget, load);
+        let machine_shared = !load.exclusive && (!budget.exclusive || load.jobs == 0);
+        let slot_free = budget.estimate.is_some() || load.slots < self.max_builds;
+        let memory_fits = load.memory_mib.saturating_add(budget.memory_mib) <= memory_limit_mib;
+        machine_shared && slot_free && budget.cpu <= cpu && memory_fits
+    }
+}
+
+/// When a running job is expected to end. One already running when the waiting
+/// job arrived is expected to run at least as long again as it has so far, as
+/// process lifetimes do; one that started later keeps its prediction, so work
+/// admitted around a waiting job cannot keep pushing that job's start back.
+fn expected_end(job: &Job, arrived_ms: Option<u64>, now_ms: u64) -> u64 {
+    let Some(started) = job.started_at_ms else {
+        return now_ms;
+    };
+    let predicted = job
+        .request
+        .predicted_wall_ms
+        .map(|wall| started.saturating_add(wall));
+    let end = if arrived_ms.is_some_and(|arrived| started < arrived) {
+        predicted
+            .unwrap_or(0)
+            .max(now_ms.saturating_mul(2).saturating_sub(started))
+    } else {
+        predicted.unwrap_or(now_ms)
+    };
+    end.max(now_ms)
+}
+
+/// Capacity kept for the first job that does not fit, as EASY backfilling keeps it:
+/// the moment enough running work is expected to end for it, and what will still
+/// be running then.
+struct Reservation {
+    budget: Budget,
+    shadow_ms: u64,
+    at_shadow: Load,
+}
+
+impl Reservation {
+    fn of(head: &Job, active: &[&Job], rules: &Rules, capacity: &Capacity) -> Option<Self> {
+        let ends: Vec<_> = active
+            .iter()
+            .map(|job| (expected_end(job, head.queued_at_ms, capacity.now_ms), *job))
+            .collect();
+        let mut moments: Vec<_> = ends.iter().map(|(end, _)| *end).collect();
+        moments.push(capacity.now_ms);
+        moments.sort_unstable();
+        moments.into_iter().find_map(|moment| {
+            let at_shadow = Load::of(
+                ends.iter()
+                    .filter(|(end, _)| *end > moment)
+                    .map(|(_, job)| *job),
+                capacity,
+            );
+            rules.fits(&head.request.budget, &at_shadow).then(|| Self {
+                budget: head.request.budget.clone(),
+                shadow_ms: moment,
+                at_shadow,
+            })
+        })
+    }
+
+    /// Whether `job` can start without delaying the reserved one: it still fits
+    /// beside it once the work expected to end first has ended, or it is itself
+    /// expected to end before then.
+    fn admits(&mut self, job: &Job, rules: &Rules, now_ms: u64) -> bool {
+        let mut beside = self.at_shadow;
+        beside.add(job, job.request.budget.memory_mib);
+        if rules.fits(&self.budget, &beside) {
+            self.at_shadow = beside;
+            return true;
+        }
+        job.request
+            .predicted_wall_ms
+            .is_some_and(|wall| now_ms.saturating_add(wall) <= self.shadow_ms)
+    }
 }
 
 pub fn eligible(jobs: &[Job], config: &Config, capacity: &Capacity) -> Vec<u64> {
@@ -331,25 +490,25 @@ pub fn grants(jobs: &[Job], config: &Config, capacity: &Capacity) -> Grants {
     if capacity.pressure == Pressure::Held || capacity.legacy_active {
         return Grants {
             chosen,
-            overtaken: Vec::new(),
+            ..Grants::default()
         };
     }
     let limit = admission_budget(config, capacity.pressure);
-    let max_builds = if capacity.pressure == Pressure::Constrained {
-        1
-    } else {
-        config.max_builds
+    let rules = Rules {
+        config,
+        pressure: capacity.pressure,
+        memory_limit_mib: limit.memory_mib,
+        max_builds: if capacity.pressure == Pressure::Constrained {
+            1
+        } else {
+            config.max_builds
+        },
     };
     let mut active: Vec<&Job> = jobs
         .iter()
         .filter(|job| job.holds_build_capacity())
         .collect();
-    let mut cpu = active.iter().map(|job| job.request.budget.cpu).sum::<u32>();
-    let mut memory = active
-        .iter()
-        .map(|job| capacity.occupied_mib(job))
-        .sum::<u64>()
-        .saturating_add(capacity.run_memory_mib);
+    let mut load = Load::of(active.iter().copied(), capacity);
     let mut fresh_memory = 0_u64;
     // Free memory is a cautious figure: with nothing of ours running, one build
     // may start on it, or big apps would stop the queue for good.
@@ -370,8 +529,8 @@ pub fn grants(jobs: &[Job], config: &Config, capacity: &Capacity) -> Grants {
         .len();
     if active.is_empty()
         && !ready.is_empty()
-        && ready_lanes < max_builds
-        && ready.len() < max_builds.saturating_mul(2)
+        && ready_lanes < rules.max_builds
+        && ready.len() < rules.max_builds.saturating_mul(2)
         && !ready[0].request.budget.exclusive
         && let Some(index) = waiting.iter().position(|job| {
             !job.request.prepared
@@ -385,8 +544,11 @@ pub fn grants(jobs: &[Job], config: &Config, capacity: &Capacity) -> Grants {
         let preparation = waiting.remove(index);
         waiting.insert(0, preparation);
     }
+    let mut first_skipped: Option<&Job> = None;
     let mut skipped = Vec::new();
     let mut overtaken = Vec::new();
+    let mut holds = std::collections::BTreeMap::new();
+    let mut reservation: Option<Reservation> = None;
     let mut passes = MAX_PASSES;
     for job in waiting {
         if capacity.pressure == Pressure::Constrained && !(idle && active.is_empty()) {
@@ -409,48 +571,60 @@ pub fn grants(jobs: &[Job], config: &Config, capacity: &Capacity) -> Grants {
         if capacity.pressure == Pressure::Constrained && budget.exclusive {
             continue;
         }
-        let exclusive = active.iter().any(|job| job.request.budget.exclusive);
-        let (free, memory_limit) = if budget.exclusive {
-            (
-                config.cpu_capacity.saturating_sub(cpu),
-                config.memory_capacity_mib,
-            )
-        } else {
-            (free_cpu(config, capacity.pressure, cpu), limit.memory_mib)
-        };
-        let slots = active
-            .iter()
-            .filter(|job| job.request.budget.estimate.is_none())
-            .count();
-        if exclusive
-            || (budget.exclusive && !active.is_empty())
-            || (budget.estimate.is_none() && slots >= max_builds)
-            || budget.cpu > free
-            || memory.saturating_add(budget.memory_mib) > memory_limit
+        let fits = rules.fits(budget, &load);
+        if !fits
             || (fresh_memory.saturating_add(capacity.fresh_mib(job)) > capacity.new_memory_mib
                 && !(idle && active.is_empty()))
         {
-            passes = passes.min(MAX_PASSES.saturating_sub(job.passed));
-            if passes == 0 {
-                break;
+            if !fits {
+                let (free_cpu, free_memory_mib) = rules.free(budget, &load);
+                holds.insert(
+                    job.sequence,
+                    Hold::DoesNotFit {
+                        cpu: budget.cpu,
+                        memory_mib: budget.memory_mib,
+                        free_cpu,
+                        free_memory_mib,
+                    },
+                );
+                if first_skipped.is_none() {
+                    reservation = Reservation::of(job, &active, &rules, capacity);
+                }
             }
+            first_skipped.get_or_insert(job);
+            passes = passes.min(MAX_PASSES.saturating_sub(job.passed));
             skipped.push(job.sequence);
             continue;
         }
-        cpu += budget.cpu;
-        memory += budget.memory_mib;
+        if let Some(blocker) = first_skipped
+            && !reservation
+                .as_mut()
+                .is_some_and(|reservation| reservation.admits(job, &rules, capacity.now_ms))
+        {
+            if passes == 0 {
+                holds.insert(
+                    job.sequence,
+                    Hold::Reserved {
+                        id: blocker.request.id.clone(),
+                        cpu: blocker.request.budget.cpu,
+                        memory_mib: blocker.request.budget.memory_mib,
+                    },
+                );
+                continue;
+            }
+            passes -= 1;
+            overtaken.extend_from_slice(&skipped);
+        }
+        load.add(job, budget.memory_mib);
         fresh_memory += capacity.fresh_mib(job);
         active.push(job);
         chosen.push(job.sequence);
-        if !skipped.is_empty() {
-            overtaken.extend_from_slice(&skipped);
-            passes -= 1;
-            if passes == 0 {
-                break;
-            }
-        }
     }
-    Grants { chosen, overtaken }
+    Grants {
+        chosen,
+        overtaken,
+        holds,
+    }
 }
 
 /// Queued fast-lane requests that may be checked now, ahead of the build queue.
@@ -504,53 +678,83 @@ pub fn fast_lane(jobs: &[Job], config: &Config, capacity: &Capacity) -> Vec<u64>
     chosen.iter().map(|job| job.sequence).collect()
 }
 
-pub fn reason<'a>(job: &Job, jobs: &[Job], capacity: &'a Capacity) -> &'a str {
-    waiting(job, jobs, capacity).1
+pub fn reason(job: &Job, jobs: &[Job], capacity: &Capacity) -> String {
+    waiting(job, jobs, capacity, None).1
 }
 
-pub fn waiting<'a>(job: &Job, jobs: &[Job], capacity: &'a Capacity) -> (WaitKind, &'a str) {
+pub fn waiting(
+    job: &Job,
+    jobs: &[Job],
+    capacity: &Capacity,
+    hold: Option<&Hold>,
+) -> (WaitKind, String) {
+    let disk = capacity.limit.is_some_and(Limit::about_disk);
+    let limited = |fallback: &str| capacity.reason.clone().unwrap_or_else(|| fallback.into());
     if capacity.drained {
-        (WaitKind::Draining, "queue is draining")
+        (WaitKind::Draining, "queue is draining".into())
     } else if job.request.admission() == Admission::Maintenance {
-        (WaitKind::Maintenance, "workspace is busy")
+        (WaitKind::Maintenance, "workspace is busy".into())
     } else if capacity.legacy_active {
         (
             WaitKind::LegacyDraining,
-            "legacy Bazel invocations are draining",
+            "legacy Bazel invocations are draining".into(),
         )
     } else if capacity.pressure == Pressure::Held {
         (
-            WaitKind::MemoryHeld,
-            capacity
-                .reason
-                .as_deref()
-                .unwrap_or("memory sample unavailable"),
+            if disk {
+                WaitKind::Disk
+            } else {
+                WaitKind::MemoryHeld
+            },
+            limited("memory sample unavailable"),
         )
     } else if jobs
         .iter()
         .any(|other| other.holds_capacity() && other.request.lane == job.request.lane)
     {
-        (WaitKind::WorkspaceBusy, "workspace is busy")
+        (WaitKind::WorkspaceBusy, "workspace is busy".into())
     } else if matches!(
         capacity.pressure,
         Pressure::Constrained | Pressure::Overloaded
     ) && jobs.iter().any(|other| other.holds_metered_capacity())
     {
         (
-            if capacity.pressure == Pressure::Overloaded {
+            if disk {
+                WaitKind::Disk
+            } else if capacity.pressure == Pressure::Overloaded {
                 WaitKind::CpuOverload
             } else {
                 WaitKind::ReducedAdmission
             },
-            capacity.reason.as_deref().unwrap_or("reduced admission"),
+            limited("reduced admission"),
         )
     } else if capacity.fresh_mib(job) > capacity.new_memory_mib {
-        (WaitKind::WaitingForMemory, "waiting for free memory")
-    } else {
+        (WaitKind::WaitingForMemory, "waiting for free memory".into())
+    } else if let Some(Hold::DoesNotFit {
+        cpu,
+        memory_mib,
+        free_cpu,
+        free_memory_mib,
+    }) = hold
+    {
         (
-            WaitKind::Capacity,
-            capacity.reason.as_deref().unwrap_or("resource capacity"),
+            WaitKind::DoesNotFit,
+            format!(
+                "needs {cpu} CPU / {memory_mib} MiB, {free_cpu} CPU / {free_memory_mib} MiB free"
+            ),
         )
+    } else if let Some(Hold::Reserved {
+        id,
+        cpu,
+        memory_mib,
+    }) = hold
+    {
+        (
+            WaitKind::Reserved,
+            format!("held for {id}, which needs {cpu} CPU / {memory_mib} MiB"),
+        )
+    } else {
+        (WaitKind::Capacity, limited("resource capacity"))
     }
 }
 
@@ -587,6 +791,7 @@ mod tests {
                 workspace: lane.into(),
                 fast_lane: false,
                 predicted_cheap: false,
+                predicted_wall_ms: None,
             },
             state: state.into(),
             child: None,
@@ -600,9 +805,13 @@ mod tests {
             progress: None,
             stall: None,
             queued_at_ms: None,
+            started_at_ms: None,
             wait: None,
             waited_ms: Default::default(),
         }
+    }
+    fn started(grants: Grants) -> (Vec<u64>, Vec<u64>) {
+        (grants.chosen, grants.overtaken)
     }
     fn capacity() -> Capacity {
         Capacity {
@@ -613,6 +822,8 @@ mod tests {
             new_memory_mib: u64::MAX,
             resident_mib: Default::default(),
             reason: None,
+            now_ms: 0,
+            limit: None,
         }
     }
     fn config() -> Config {
@@ -633,11 +844,8 @@ mod tests {
             with_priority(job(4, "d", 4, false, "queued"), Priority::High),
         ];
         assert_eq!(
-            grants(&jobs, &config(), &capacity()),
-            Grants {
-                chosen: vec![4],
-                overtaken: vec![],
-            }
+            started(grants(&jobs, &config(), &capacity())),
+            (vec![4], vec![])
         );
     }
     #[test]
@@ -664,14 +872,11 @@ mod tests {
             job(3, "c", 1, false, "queued"),
         ];
         assert_eq!(
-            grants(&jobs, &config(), &capacity()),
-            Grants {
-                chosen: vec![3],
-                overtaken: vec![2],
-            }
+            started(grants(&jobs, &config(), &capacity())),
+            (vec![3], vec![2])
         );
         jobs[1].passed = MAX_PASSES;
-        assert_eq!(grants(&jobs, &config(), &capacity()), Grants::default());
+        assert!(grants(&jobs, &config(), &capacity()).chosen.is_empty());
     }
     #[test]
     fn priority_does_not_lift_a_pressure_limit() {
@@ -681,7 +886,7 @@ mod tests {
             job(1, "a", 1, false, "running"),
             with_priority(job(2, "b", 1, false, "queued"), Priority::High),
         ];
-        assert_eq!(grants(&jobs, &config(), &busy), Grants::default());
+        assert!(grants(&jobs, &config(), &busy).chosen.is_empty());
     }
     #[test]
     fn a_high_priority_job_goes_before_an_older_normal_one_of_the_same_workspace() {
@@ -699,14 +904,11 @@ mod tests {
             job(3, "c", 1, false, "queued"),
         ];
         assert_eq!(
-            grants(&jobs, &config(), &capacity()),
-            Grants {
-                chosen: vec![3],
-                overtaken: vec![2],
-            }
+            started(grants(&jobs, &config(), &capacity())),
+            (vec![3], vec![2])
         );
         jobs[1].passed = MAX_PASSES;
-        assert_eq!(grants(&jobs, &config(), &capacity()), Grants::default());
+        assert!(grants(&jobs, &config(), &capacity()).chosen.is_empty());
     }
     #[test]
     fn one_round_cannot_spend_more_passes_than_the_job_has_left() {
@@ -720,11 +922,8 @@ mod tests {
         let mut roomy = config();
         roomy.max_builds = 4;
         assert_eq!(
-            grants(&jobs, &roomy, &capacity()),
-            Grants {
-                chosen: vec![3],
-                overtaken: vec![2],
-            }
+            started(grants(&jobs, &roomy, &capacity())),
+            (vec![3], vec![2])
         );
     }
     #[test]
@@ -736,11 +935,8 @@ mod tests {
         ];
         jobs[1].passed = MAX_PASSES;
         assert_eq!(
-            grants(&jobs, &config(), &capacity()),
-            Grants {
-                chosen: vec![3],
-                overtaken: Vec::new(),
-            }
+            started(grants(&jobs, &config(), &capacity())),
+            (vec![3], Vec::new())
         );
     }
     #[test]
@@ -981,6 +1177,7 @@ mod tests {
                 pressure: monitor.mode(),
                 new_memory_mib: monitor.headroom(&config),
                 reason: monitor.signals.reason.clone(),
+                limit: monitor.signals.limit,
                 ..capacity()
             };
             for job in jobs.iter_mut().filter(|job| job.state == "queued") {
@@ -999,8 +1196,8 @@ mod tests {
                 && running == 1
             {
                 assert_eq!(
-                    waiting(queued, &jobs, &capacity),
-                    (WaitKind::ReducedAdmission, "low disk space")
+                    waiting(queued, &jobs, &capacity, None),
+                    (WaitKind::Disk, "low disk space".into())
                 );
             }
             if running == 0 && jobs.iter().any(|job| job.state == "queued") {
@@ -1337,11 +1534,8 @@ mod tests {
         );
         let jobs = vec![unmanaged, reduced];
         assert_eq!(
-            grants(&jobs, &config(), &constrained()),
-            Grants {
-                chosen: vec![2],
-                overtaken: Vec::new(),
-            }
+            started(grants(&jobs, &config(), &constrained())),
+            (vec![2], Vec::new())
         );
         assert_eq!(eligible(&jobs, &config(), &capacity()), vec![1]);
     }
@@ -1874,5 +2068,259 @@ mod tests {
         assert_eq!(eligible(&jobs, &config(), &capacity()), vec![3]);
         let clean = vec![fast, command(2, "w", "clean", "queued")];
         assert!(eligible(&clean, &config(), &capacity()).is_empty());
+    }
+
+    const MINUTE: u64 = 60_000;
+    /// The queue of 15 December 2026, at the moment it was measured: a test of
+    /// 3 CPU had run for 29 minutes, the next job wanted all 9 CPU and had used up
+    /// its passes, and five runs of 2 to 3 CPU waited behind it with 6 CPU free.
+    fn december() -> (Config, Vec<Job>) {
+        let config = Config {
+            cpu_capacity: 9,
+            memory_capacity_mib: 16_384,
+            max_builds: 2,
+            action_memory_mib: Some(6144),
+            ..Config::default()
+        };
+        let sized = |sequence, cpu, memory_mib, state| {
+            let mut job = estimated(sequence, &format!("lane-{sequence}"), cpu, state);
+            job.request.budget.memory_mib = memory_mib;
+            job.request.budget.estimate = Some(crate::protocol::Estimate {
+                cpu,
+                memory_mib,
+                measured_memory: false,
+            });
+            job.request.predicted_wall_ms = Some(6 * MINUTE);
+            job.queued_at_ms = Some(sequence * MINUTE);
+            job
+        };
+        let mut test = sized(1, 3, 6554, "running");
+        test.started_at_ms = Some(0);
+        test.request.predicted_wall_ms = None;
+        let mut whole = sized(2, 9, 5740, "queued");
+        whole.passed = MAX_PASSES;
+        let mut jobs = vec![test, whole];
+        for (sequence, cpu) in [(3, 2), (4, 3), (5, 2), (6, 3), (7, 2)] {
+            jobs.push(sized(sequence, cpu, 1500, "queued"));
+        }
+        (config, jobs)
+    }
+    fn at(now_ms: u64) -> Capacity {
+        Capacity {
+            now_ms,
+            ..capacity()
+        }
+    }
+    /// Runs the queue minute by minute until every job has finished and returns
+    /// when each started. `real` is how long each one really runs.
+    fn simulate(
+        config: &Config,
+        mut jobs: Vec<Job>,
+        real: &dyn Fn(&Job) -> u64,
+        from_ms: u64,
+        arrivals: Vec<Job>,
+    ) -> std::collections::BTreeMap<u64, u64> {
+        let mut arrivals = std::collections::VecDeque::from(arrivals);
+        let mut started = std::collections::BTreeMap::new();
+        let mut now = from_ms;
+        while jobs.iter().any(|job| job.state != "finished") || !arrivals.is_empty() {
+            assert!(
+                now < from_ms + 24 * 60 * MINUTE,
+                "the queue never emptied: {:?}",
+                jobs.iter()
+                    .filter(|job| job.state != "finished")
+                    .map(|job| (job.sequence, &job.state, job.passed))
+                    .collect::<Vec<_>>()
+            );
+            for job in jobs.iter_mut().filter(|job| job.state == "running") {
+                if job.started_at_ms.unwrap() + real(job) <= now {
+                    job.state = "finished".into();
+                }
+            }
+            while arrivals
+                .front()
+                .is_some_and(|job| job.queued_at_ms.unwrap() <= now)
+            {
+                jobs.push(arrivals.pop_front().unwrap());
+            }
+            let granted = grants(&jobs, config, &at(now));
+            for job in &mut jobs {
+                if granted.chosen.contains(&job.sequence) {
+                    job.state = "running".into();
+                    job.started_at_ms = Some(now);
+                    started.insert(job.sequence, now);
+                }
+                job.passed += granted
+                    .overtaken
+                    .iter()
+                    .filter(|sequence| **sequence == job.sequence)
+                    .count() as u32;
+            }
+            now += MINUTE;
+        }
+        started
+    }
+    #[test]
+    fn the_queue_of_15_december_runs_the_small_jobs_while_the_whole_machine_job_waits() {
+        let (config, jobs) = december();
+        let now = 29 * MINUTE;
+        let granted = grants(&jobs, &config, &at(now));
+        let cpu: u32 = jobs
+            .iter()
+            .filter(|job| granted.chosen.contains(&job.sequence))
+            .map(|job| job.request.budget.cpu)
+            .sum();
+        assert_eq!(granted.chosen, vec![3, 4], "6 free CPU stayed idle");
+        assert_eq!(cpu, 5);
+        assert!(granted.overtaken.is_empty());
+        let test_ends = 45 * MINUTE;
+        let started = simulate(
+            &config,
+            jobs,
+            &|job| match job.sequence {
+                1 => test_ends,
+                _ => 3 * MINUTE,
+            },
+            now,
+            Vec::new(),
+        );
+        assert!((3..=7).all(|sequence| started[&sequence] < test_ends));
+        assert_eq!(started[&2], test_ends);
+    }
+    #[test]
+    fn a_stream_of_small_jobs_cannot_keep_the_whole_machine_job_waiting() {
+        for (label, small_runs) in [
+            ("honest", 3 * MINUTE),
+            ("twice its prediction", 12 * MINUTE),
+        ] {
+            let (config, mut jobs) = december();
+            jobs.truncate(2);
+            let arrivals: Vec<_> = (0..60)
+                .map(|minute| {
+                    let mut job = jobs[1].clone();
+                    job.sequence = 100 + minute;
+                    job.request.id = job.sequence.to_string();
+                    job.request.lane = format!("small-{minute}");
+                    job.request.workspace = job.request.lane.clone();
+                    job.request.budget.cpu = 2;
+                    job.request.budget.memory_mib = 1500;
+                    job.request.budget.estimate = Some(crate::protocol::Estimate {
+                        cpu: 2,
+                        memory_mib: 1500,
+                        measured_memory: false,
+                    });
+                    job.request.predicted_wall_ms = Some(6 * MINUTE);
+                    job.queued_at_ms = Some((3 + 3 * minute) * MINUTE);
+                    job.passed = 0;
+                    job
+                })
+                .collect();
+            let blocker_ends = 30 * MINUTE;
+            let started = simulate(
+                &config,
+                jobs,
+                &|job| match job.sequence {
+                    1 => blocker_ends,
+                    2 => 10 * MINUTE,
+                    _ => small_runs,
+                },
+                2 * MINUTE,
+                arrivals,
+            );
+            assert!(
+                started[&2] <= blocker_ends + small_runs + MINUTE,
+                "{label}: the whole-machine job started at minute {}",
+                started[&2] / MINUTE
+            );
+            assert!(
+                started
+                    .keys()
+                    .any(|sequence| *sequence >= 100 && started[sequence] < blocker_ends)
+            );
+        }
+    }
+    #[test]
+    fn a_job_expected_to_outlast_the_reservation_waits_for_it_and_says_so() {
+        let (config, mut jobs) = december();
+        jobs.truncate(3);
+        jobs[2].request.predicted_wall_ms = Some(90 * MINUTE);
+        let now = 29 * MINUTE;
+        let granted = grants(&jobs, &config, &at(now));
+        assert!(granted.chosen.is_empty());
+        assert_eq!(
+            waiting(&jobs[2], &jobs, &at(now), granted.holds.get(&3)),
+            (
+                WaitKind::Reserved,
+                "held for 2, which needs 9 CPU / 5740 MiB".into()
+            )
+        );
+        assert_eq!(
+            waiting(&jobs[1], &jobs, &at(now), granted.holds.get(&2)),
+            (
+                WaitKind::DoesNotFit,
+                "needs 9 CPU / 5740 MiB, 6 CPU / 9830 MiB free".into()
+            )
+        );
+        jobs[2].request.predicted_wall_ms = None;
+        assert!(grants(&jobs, &config, &at(now)).chosen.is_empty());
+    }
+    #[test]
+    fn a_job_that_fits_beside_the_reserved_one_starts_without_spending_its_passes() {
+        let (config, mut jobs) = december();
+        jobs.truncate(4);
+        jobs[1].request.budget.cpu = 6;
+        jobs[1].request.budget.estimate = None;
+        jobs[0].request.budget.cpu = 6;
+        jobs[2].request.budget.cpu = 3;
+        jobs[2].request.predicted_wall_ms = None;
+        jobs[3].request.predicted_wall_ms = Some(MINUTE);
+        let granted = grants(&jobs, &config, &at(29 * MINUTE));
+        assert_eq!(granted.chosen, vec![3]);
+        assert!(granted.overtaken.is_empty());
+        assert!(matches!(
+            granted.holds.get(&4),
+            Some(Hold::DoesNotFit { .. })
+        ));
+    }
+    #[test]
+    fn a_job_that_started_after_the_waiting_one_arrived_cannot_stretch_its_reservation() {
+        let (config, mut jobs) = december();
+        jobs.truncate(3);
+        jobs[0].started_at_ms = Some(3 * MINUTE);
+        jobs[0].request.predicted_wall_ms = Some(6 * MINUTE);
+        jobs[2].request.predicted_wall_ms = Some(MINUTE);
+        assert!(grants(&jobs, &config, &at(20 * MINUTE)).chosen.is_empty());
+        jobs[0].started_at_ms = Some(0);
+        assert_eq!(grants(&jobs, &config, &at(20 * MINUTE)).chosen, vec![3]);
+    }
+    #[test]
+    fn disk_and_memory_waits_name_their_own_reason() {
+        let jobs = vec![
+            job(1, "a", 1, false, "running"),
+            job(2, "b", 1, false, "queued"),
+        ];
+        for (pressure, limit) in [
+            (Pressure::Constrained, Limit::DiskLow),
+            (Pressure::Held, Limit::DiskCritical),
+        ] {
+            let full = Capacity {
+                pressure,
+                limit: Some(limit),
+                reason: Some(limit.reason().into()),
+                ..capacity()
+            };
+            assert_eq!(
+                waiting(&jobs[1], &jobs, &full, None),
+                (WaitKind::Disk, limit.reason().into())
+            );
+        }
+        let short = Capacity {
+            new_memory_mib: 0,
+            ..capacity()
+        };
+        assert_eq!(
+            waiting(&jobs[1], &jobs, &short, None).0,
+            WaitKind::WaitingForMemory
+        );
     }
 }
