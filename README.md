@@ -65,7 +65,7 @@ An illustrative call from an agent while another workspace occupies the budget:
 
 ```text
 $ bazelisk test //app:all 2> build.log
-bazelqueue: queued 4242-1792672532967253000 at position 2 (waiting: resource capacity)
+bazelqueue: queued 4242-1792672532967253000 at position 2 (waiting: needs 6 CPU / 8192 MiB, 2 CPU / 3072 MiB free)
 bazelqueue: this call exits when the build ends and then prints a `bazelqueue: finished` summary with each failure and its log; wait for it instead of polling status, pgrep or the log
 bazelqueue: started 4242-1792672532967253000 after 3m12s in queue
 INFO: …Bazel's own output…
@@ -183,8 +183,17 @@ and reason. `status --json` includes those details in the retained job records.
 Each queued job there also carries `queued_at_ms` (Unix milliseconds when it
 entered the queue) and `wait` with its `position`, a typed `kind` and the
 `reason` text for people. `kind` is one of `draining`, `maintenance`,
-`legacy_draining`, `memory_held`, `reduced_admission` (swap, memory pressure or
-low disk), `cpu_overload`, `workspace_busy`, `waiting_for_memory` or `capacity`.
+`legacy_draining`, `memory_held`, `reduced_admission` (swap or memory pressure),
+`disk` (low, almost full or unreadable disk), `cpu_overload`, `workspace_busy`,
+`waiting_for_memory`, `does_not_fit` (it needs more CPU or memory than is free
+now), `reserved` (it fits, but would delay an earlier job that does not; the
+reason names that job) or `capacity` (only in waits recorded by older versions).
+Plain `status` prints the same kind and reason after each queued job:
+
+```text
+4242-1 queued test 9 CPU 5740 MiB /src/app | waiting (does not fit): needs 9 CPU / 5740 MiB, 6 CPU / 9830 MiB free
+4243-1 queued test 3 CPU 1500 MiB /src/lib | waiting (reserved): held for 4242-1, which needs 9 CPU / 5740 MiB
+```
 Every job also keeps `waited_ms`: the milliseconds it spent queued under each
 `kind`. All of these fields are additive.
 Recovered requests with no known result end with exit 125; `bazelqueue wait ID`

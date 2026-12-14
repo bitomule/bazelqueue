@@ -136,6 +136,13 @@ impl Limit {
         }
     }
 
+    pub fn about_disk(self) -> bool {
+        matches!(
+            self,
+            Self::DiskUnavailable | Self::DiskCritical | Self::DiskLow
+        )
+    }
+
     pub fn mode(self) -> Pressure {
         match self {
             Self::CpuOverload => Pressure::Overloaded,
@@ -396,6 +403,7 @@ mod tests {
                 workspace: workspace.into(),
                 fast_lane: true,
                 predicted_cheap: false,
+                predicted_wall_ms: None,
                 priority: Default::default(),
             },
             state: "finished".into(),
@@ -415,6 +423,7 @@ mod tests {
             progress: None,
             stall: None,
             queued_at_ms: None,
+            started_at_ms: None,
             wait: None,
             waited_ms: Default::default(),
         }

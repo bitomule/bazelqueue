@@ -347,7 +347,7 @@ fn show(event: Event, json: bool) -> Result<()> {
                 "unmetered".to_owned()
             };
             println!(
-                "{} {} {} {} {}{}{}",
+                "{} {} {} {} {}{}{}{}",
                 job.request.id,
                 job.state,
                 job.request.command,
@@ -357,6 +357,11 @@ fn show(event: Event, json: bool) -> Result<()> {
                 job.reason
                     .as_ref()
                     .map(|reason| format!(" | {reason}"))
+                    .unwrap_or_default(),
+                job.wait
+                    .as_ref()
+                    .filter(|_| job.state == "queued")
+                    .map(|wait| format!(" | waiting ({}): {}", wait.kind.describe(), wait.reason))
                     .unwrap_or_default()
             );
         }

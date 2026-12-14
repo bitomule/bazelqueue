@@ -129,6 +129,9 @@ pub struct Request {
     pub predicted_cheap: bool,
     #[serde(default)]
     pub priority: Priority,
+    /// A generous guess at how long this invocation runs, from its own latest runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_wall_ms: Option<u64>,
 }
 
 /// How a request is admitted. Only metered requests consume build capacity; the
@@ -241,6 +244,9 @@ pub struct Job {
     /// Unix milliseconds at which the request entered the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_at_ms: Option<u64>,
+    /// Unix milliseconds at which the queue last granted this job its capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
     /// Where a queued job stands and what holds it, as the queue last judged it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<Wait>,
@@ -261,7 +267,11 @@ pub enum WaitKind {
     CpuOverload,
     WorkspaceBusy,
     WaitingForMemory,
+    /// Kept for waits recorded before the kinds below existed.
     Capacity,
+    DoesNotFit,
+    Reserved,
+    Disk,
 }
 
 impl WaitKind {
@@ -276,6 +286,9 @@ impl WaitKind {
             Self::WorkspaceBusy => "workspace busy",
             Self::WaitingForMemory => "waiting for free memory",
             Self::Capacity => "reserved capacity",
+            Self::DoesNotFit => "does not fit",
+            Self::Reserved => "reserved",
+            Self::Disk => "disk space",
         }
     }
 }
@@ -512,6 +525,8 @@ mod tests {
         );
         let restored: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
         assert_eq!(restored.waited_ms, job.waited_ms);
+        assert_eq!(job.started_at_ms, None);
+        assert_eq!(job.request.predicted_wall_ms, None);
     }
     #[test]
     fn requests_without_a_priority_are_normal_and_priorities_round_trip() {

@@ -207,6 +207,8 @@ mod tests {
                     new_memory_mib: 9216,
                     resident_mib: Default::default(),
                     reason: None,
+                    now_ms: 0,
+                    limit: None,
                 };
                 assert!(scheduler::eligible(&jobs, &config, &capacity).is_empty());
                 let Decision::Finish(reason) = decide(&jobs[0], observation(native)) else {

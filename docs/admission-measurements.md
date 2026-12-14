@@ -240,3 +240,57 @@ waiting for all tests, against the measured 20.9 s, 343 s and 54.6 h.
 Cheap runs are those that ran 20 s or less. The replay leaves out hook and probe time, about 1 s of a
 real fast-lane start, and models a workspace server as 1,200 MiB. Runs that really compile still
 wait behind builds.
+
+## Whole-machine job held the queue, 15 December 2026
+
+`status` at 13:20: one test of 3 CPU / 6.4 GB had run for 29 minutes; the head of
+the queue asked for 9 CPU, the whole capacity; five runs of 2 to 3 CPU that fit in
+the 6 free CPU waited behind it. Memory and disk were normal ("full admission").
+The head had used its four passes, and after them nothing could start ahead of
+it, so the machine sat almost idle until the test ended.
+
+Sources and choices:
+
+- EASY backfilling (Lifka, IBM SP) reserves only for the head of the queue, at the
+  time running work is expected to free enough for it, and lets later jobs start
+  when they end before then or fit beside it. [Mu'alem and Feitelson, TPDS 2001](https://www.cse.huji.ac.il/~feit/papers/SP2backfil01TPDS.pdf)
+  found it better than conservative backfilling, which reserves for every job, in
+  most cases, and found user runtime estimates inaccurate. Take EASY.
+- [Tsafrir, Etsion and Feitelson, TPDS 2007](https://www.cse.huji.ac.il/~feit/papers/Pred07TPDS.pdf)
+  predict runtimes from the latest runs instead of asking users, and lengthen a
+  prediction a job exceeds instead of killing it. Take both: there are no user
+  estimates here, and a reservation never cancels running work.
+- [Slurm](https://slurm.schedmd.com/sched_config.html) starts a lower-priority
+  job only if it does not delay the expected start of higher ones, and a planning
+  window shorter than the longest job can leave a large one pending for good
+  ([slurm-users](https://groups.google.com/g/slurm-users/c/naw8bcqAsFo)). Take the
+  rule; there is no window, the reservation covers the whole wait.
+- Harchol-Balter and Downey, "Exploiting process lifetime distributions for
+  dynamic load balancing" (SIGMETRICS 1996): a process that has run T seconds
+  runs another T with probability about one half. Take it as the expected end of
+  work already running when the reserved job arrived, which has no other bound.
+
+Durations recorded on the host where this happened (one key per invocation):
+
+| Measure | Value |
+|---|---|
+| Invocations with any wall time / with two or more | 182 / 73 of 512 |
+| Next run within the longest of the earlier runs | 60 % |
+| Next run within twice that longest run | 86 % |
+| Ratio of next run to that longest: p50 / p90 / p95 | 0.88 / 2.65 / 4.18 |
+| Wall time p50 / p90 / p95 / max | 20 s / 211 s / 341 s / 35 min |
+
+Predictions therefore take twice the longest recent run and are allowed to be
+wrong: a job that runs past its prediction delays the reserved job by the
+overrun and is expected to end at once, so it opens no further gap; a job
+without any recorded run keeps the old bound of four passes. The guarantee does
+not rest on a prediction being right: only work running before the reserved job
+arrived can push its shadow time back.
+
+Scheduler tests on virtual time, without loading the machine:
+
+| Test | Without the change | With it |
+|---|---|---|
+| The 15 December queue at minute 29 | Nothing starts ("6 free CPU stayed idle") | Runs of 2 and 3 CPU start; the 9 CPU job starts when the test ends |
+| 60 runs of 2 CPU arriving every 3 minutes, each running twice its prediction | With every running job allowed to stretch the shadow time, the 9 CPU job starts at minute 198 | It starts by minute 43: the 30-minute blocker plus one run |
+

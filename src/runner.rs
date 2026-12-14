@@ -515,8 +515,10 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
         workspace: workspace.to_string_lossy().into_owned(),
         fast_lane: !generic && config.fast_lane_slots > 0 && bazel::checkable(&invocation),
         predicted_cheap: false,
+        predicted_wall_ms: None,
     };
     request.predicted_cheap = request.fast_lane && history.predicts_cheap();
+    request.predicted_wall_ms = history.predicted_wall_ms();
     if generic {
         #[cfg(feature = "test-fixtures")]
         if backend
