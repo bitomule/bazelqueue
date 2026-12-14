@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.20](https://github.com/bitomule/bazelqueue/compare/v0.1.19...v0.1.20) - 2026-12-14
+
+### Fixed
+
+- start jobs that fit around a whole-machine job and say why each one waits ([#63](https://github.com/bitomule/bazelqueue/pull/63))
+
 ## [0.1.19](https://github.com/bitomule/bazelqueue/compare/v0.1.18...v0.1.19) - 2026-12-11
 
 ### Added
