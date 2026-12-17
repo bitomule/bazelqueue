@@ -57,9 +57,10 @@ enum Control {
         replace: bool,
         #[arg(long)]
         migrate: bool,
-        #[arg(long)]
+        #[arg(long = "dry-run", alias = "preview")]
         preview: bool,
     },
+    #[command(alias = "undo")]
     Uninstall,
     Config {
         #[command(subcommand)]

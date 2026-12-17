@@ -119,6 +119,7 @@ pub enum Limit {
     DiskLow,
     Swapping,
     PressureCritical,
+    CompressedMemory,
     CpuOverload,
 }
 
@@ -132,6 +133,7 @@ impl Limit {
             Self::DiskLow => "low disk space",
             Self::Swapping => "macOS is swapping",
             Self::PressureCritical => "memory pressure (critical)",
+            Self::CompressedMemory => "a quarter of the RAM is compressed",
             Self::CpuOverload => "CPU overload",
         }
     }
@@ -146,9 +148,22 @@ impl Limit {
     pub fn mode(self) -> Pressure {
         match self {
             Self::CpuOverload => Pressure::Overloaded,
-            Self::DiskLow | Self::Swapping | Self::PressureCritical => Pressure::Constrained,
+            Self::DiskLow | Self::Swapping | Self::PressureCritical | Self::CompressedMemory => {
+                Pressure::Constrained
+            }
             _ => Pressure::Held,
         }
+    }
+}
+
+/// macOS keeps reporting normal pressure while a quarter of the RAM is compressed.
+const COMPRESSED_MEMORY_PERCENT: u64 = 25;
+
+impl Sample {
+    pub fn compressed_memory_is_high(&self) -> bool {
+        self.compressor_mib.is_some_and(|compressed| {
+            self.total_mib > 0 && compressed * 100 >= self.total_mib * COMPRESSED_MEMORY_PERCENT
+        })
     }
 }
 
@@ -281,6 +296,8 @@ impl Monitor {
             Some(Limit::Swapping)
         } else if sample.memory_pressure() == Some(MemoryPressure::Critical) {
             Some(Limit::PressureCritical)
+        } else if sample.compressed_memory_is_high() {
+            Some(Limit::CompressedMemory)
         } else if self.overloaded {
             Some(Limit::CpuOverload)
         } else {
@@ -475,6 +492,24 @@ mod tests {
         assert_eq!(monitor.signals.limit, Some(Limit::PressureCritical));
         assert_eq!(monitor.mode(), Pressure::Constrained);
         monitor.update(sample(4000, 1, 0), &config);
+        assert_eq!(monitor.mode(), Pressure::Normal);
+    }
+    #[test]
+    fn a_quarter_of_the_ram_compressed_reduces_admission_while_pressure_reads_normal() {
+        let config = Config::default();
+        let mut monitor = settled(&config, 1);
+        let mut compressed = sample(2000, 1, 0);
+        compressed.compressor_mib = Some(4499);
+        monitor.update(compressed.clone(), &config);
+        assert_eq!(monitor.signals.limit, None);
+        compressed.at_ms = 3000;
+        compressed.compressor_mib = Some(4500);
+        monitor.update(compressed.clone(), &config);
+        assert_eq!(monitor.signals.limit, Some(Limit::CompressedMemory));
+        assert_eq!(monitor.mode(), Pressure::Constrained);
+        compressed.at_ms = 4000;
+        compressed.compressor_mib = Some(1000);
+        monitor.update(compressed, &config);
         assert_eq!(monitor.mode(), Pressure::Normal);
     }
     #[test]
