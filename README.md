@@ -85,7 +85,7 @@ waits. In a terminal, every position change is shown as it happens.
 | Several agents use different worktrees | CPU and memory reservations determine which calls fit. A call that fits may pass one that does not, at most four times; same-server calls of the same priority keep FIFO order. |
 | A build is more urgent than the queue ahead of it | Give it `BAZELQUEUE_PRIORITY=high` (or `bazelqueue exec --priority high -- ...`). In the queue, higher priority goes first and arrival order breaks ties; it takes the next free slot but never cuts a running build, and low disk, swap and CPU limits apply to it like to any other call. `low` waits behind `normal` and `high`, with no aging. |
 | A build or test has nothing to rebuild | Bazel's own up-to-date check runs in a small fast-lane slot; if it passes, the call starts at once instead of waiting behind other builds. |
-| The machine runs short | High CPU load halves new work. Critical pressure, macOS writing to swap or low disk space admit one smaller build, only with nothing else of the queue running. A disk almost full or a sensor without data hold new builds. Running ones keep their reservation, and the next safe sample restores full admission. |
+| The machine runs short | High CPU load halves new work. Critical pressure, a quarter of the RAM held compressed, macOS writing to swap or low disk space admit one smaller build, only with nothing else of the queue running. A disk almost full or a sensor without data hold new builds. Running ones keep their reservation, and the next safe sample restores full admission. |
 | The caller disappears | Its owned backend is cancelled. Capacity is retained until completion or verified recovery. |
 | A build stops progressing | With no Bazel events, output or CPU for `stall_minutes`, the call exits with 124 (`TIMEOUT`) and its hung server is killed. A slow test keeps running: Bazel's progress lines count as output. |
 | The coordinator restarts | Guardians reconnect without submitting the command a second time. |
@@ -227,9 +227,12 @@ not remove the executable needed by an active guardian.
 Restore the original user shims before removing the formula:
 
 ```sh
-bazelqueue uninstall
+bazelqueue undo
 brew uninstall bazelqueue
 ```
+
+`bazelqueue setup --dry-run` lists every step setup would take without changing
+anything; `undo` is the same command as `uninstall`.
 
 Uninstall checks ownership and refuses active requests. It preserves independent
 edits to shell profiles. [Installation lifecycle](docs/installation.md).

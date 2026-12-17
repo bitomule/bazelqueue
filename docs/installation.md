@@ -8,11 +8,12 @@ startup stages. Bash keeps the existing active login profile. Existing process e
 agents must inherit the activated PATH. Doctor and command resolution should be
 checked before assuming interception.
 
-Setup previews foreign destinations before an explicit --replace. Its native
+`setup --dry-run` (alias `--preview`) lists every step setup would take and changes
+nothing; it previews foreign destinations before an explicit --replace. Its native
 installation journal captures before/after images for configuration, executable
 selection, links, backups, shell integration and manifest before mutation. A
 committed transaction finalizes; an interrupted one rolls back idempotently.
-Original uninstall backups remain unchanged through upgrades. Uninstall removes
+Original uninstall backups remain unchanged through upgrades. Uninstall (alias `undo`) removes
 only owned links and unchanged owned PATH blocks, preserving independent user
 edits. It refuses active requests until the queue has drained.
 

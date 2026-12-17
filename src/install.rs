@@ -558,7 +558,7 @@ pub async fn setup(
             let original = image(path)?;
             if original != Image::Missing && !replace {
                 bail!(
-                    "{} exists; inspect setup --preview --replace, then use setup --replace",
+                    "{} exists; inspect setup --dry-run --replace, then use setup --replace",
                     path.display()
                 );
             }
@@ -673,6 +673,21 @@ pub async fn setup(
     }
     println!("Legacy invocations to drain: {}", config.legacy.len());
     if preview {
+        for link in &manifest.links {
+            match &link.backup {
+                Some(backup) => println!(
+                    "would link {} and keep the existing file at {}",
+                    link.path.display(),
+                    backup.display()
+                ),
+                None => println!("would link {}", link.path.display()),
+            }
+        }
+        for profile in manifest.profile.iter().chain(&manifest.profiles) {
+            println!("would add the PATH block to {}", profile.path.display());
+        }
+        println!("would write {}", paths.config.display());
+        println!("would record every change in {}", manifest_path.display());
         return Ok(());
     }
     let destination = retained_executable(paths)?;

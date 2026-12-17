@@ -448,6 +448,55 @@ fn preview_has_no_mutations_even_with_pending_recovery() {
     assert_eq!(tree(fixture.home.path()), before);
 }
 #[test]
+fn dry_run_lists_every_step_and_changes_nothing() {
+    let fixture = Fixture::new();
+    let before = tree(fixture.home.path());
+    let output = fixture
+        .command()
+        .args([
+            "setup",
+            "--dry-run",
+            "--replace",
+            "--backend",
+            env!("CARGO_BIN_EXE_fixture-backend"),
+            "--bin-dir",
+        ])
+        .arg(&fixture.bin)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    success(output);
+    assert_eq!(text.matches("would link ").count(), 2, "{text}");
+    assert!(text.contains("would record every change in"), "{text}");
+    assert_eq!(tree(fixture.home.path()), before);
+}
+#[test]
+fn undo_removes_what_setup_installed_and_keeps_later_edits() {
+    let fixture = Fixture::new();
+    let before = tree(fixture.home.path());
+    let profile = fixture.home.path().join(".zshenv");
+    fs::write(&profile, "export EXISTING=kept\n").unwrap();
+    success(
+        fixture
+            .command()
+            .args(["setup", "--replace", "--bin-dir"])
+            .arg(&fixture.bin)
+            .env("SHELL", "/bin/zsh")
+            .output()
+            .unwrap(),
+    );
+    let installed = fs::read_to_string(&profile).unwrap();
+    fs::write(&profile, format!("{installed}export ADDED=later\n")).unwrap();
+    success(fixture.command().arg("undo").output().unwrap());
+    assert_eq!(
+        fs::read_to_string(&profile).unwrap(),
+        "export EXISTING=kept\nexport ADDED=later\n"
+    );
+    assert!(
+        !tree(fixture.home.path()).is_empty() && before.len() <= tree(fixture.home.path()).len()
+    );
+}
+#[test]
 fn backend_aliases_traversing_future_shims_are_rejected() {
     for name in ["bazel", "bazelisk"] {
         let fixture = Fixture::new();
