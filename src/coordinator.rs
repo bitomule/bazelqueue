@@ -16,6 +16,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -50,6 +54,25 @@ enum Input {
 struct Look {
     reading: Option<Reading>,
     adopted: Option<NativeServer>,
+}
+
+/// Timer ticks between sweeps for orphaned build processes: a minute.
+const REAP_TICKS: u64 = if cfg!(feature = "test-fixtures") {
+    2
+} else {
+    240
+};
+
+/// Test coordinators only ever sweep their own state folder.
+fn reap_scope(paths: &Paths) -> PathBuf {
+    if cfg!(feature = "test-fixtures") {
+        paths
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| paths.root.clone())
+    } else {
+        PathBuf::from("/")
+    }
 }
 
 /// Timer ticks between looks at a running job. Test readings are virtual, so
@@ -946,6 +969,8 @@ pub async fn run(paths: Paths) -> Result<()> {
     let mut resident = HashMap::<String, u64>::new();
     let mut reserved_mib = HashMap::<String, u64>::new();
     let mut tick = 0;
+    let reaped = Arc::new(AtomicU64::new(0));
+    let sweeping = Arc::new(AtomicBool::new(false));
     let mut probing = std::collections::HashSet::new();
     let mut unresponsive: HashMap<String, tokio::time::Instant> = HashMap::new();
     let mut watches: HashMap<String, Watch> = HashMap::new();
@@ -998,7 +1023,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                                 Err(error)=>{notify(&reply,Event::Error {message:error.to_string()});continue;},
                             }
                         }
-                        let result=handle(&paths,&store,&config,&daemon,&monitor,&usage,connection,message,&reply,&mut sessions,&mut connection_ids);
+                        let result=handle(&paths,&store,&config,&daemon,&monitor,&usage,reaped.load(Ordering::SeqCst),connection,message,&reply,&mut sessions,&mut connection_ids);
                         if let Err(error)=result {notify(&reply,Event::Error {message:error.to_string()});}
                     }
                     None=>break,
@@ -1008,6 +1033,13 @@ pub async fn run(paths: Paths) -> Result<()> {
                 let _ = platform::rotate_stderr_log(&paths.root.join("daemon.log"), config.log_limit_bytes);
                 reschedule=true;
                 tick+=1;
+                if tick % REAP_TICKS == 0 && !sweeping.swap(true, Ordering::SeqCst) {
+                    let (scope,reaped,sweeping)=(reap_scope(&paths),reaped.clone(),sweeping.clone());
+                    tokio::task::spawn_blocking(move || {
+                        reaped.fetch_add(crate::orphans::reap(&scope), Ordering::SeqCst);
+                        sweeping.store(false, Ordering::SeqCst);
+                    });
+                }
                 if tick%4==0 {
                     if let Ok(updated)=Config::load(&paths) {config=updated;}
                     let sampled_jobs=store.jobs()?;
@@ -1355,6 +1387,7 @@ fn handle(
     daemon: &Daemon,
     monitor: &Monitor,
     usage: &Utilization,
+    reaped: u64,
     connection: u64,
     message: Message,
     reply: &mpsc::Sender<Event>,
@@ -1435,6 +1468,7 @@ fn handle(
                             SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
                         ),
                         legacy: legacy_owners(paths, store, config).unwrap_or_default(),
+                        reaped,
                         jobs: {
                             let jobs = store.jobs()?;
                             let cutoff = jobs
@@ -2094,6 +2128,7 @@ mod tests {
             &Daemon::current().unwrap(),
             monitor,
             &Utilization::default(),
+            0,
             1,
             message,
             &reply,

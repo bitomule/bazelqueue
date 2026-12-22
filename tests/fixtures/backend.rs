@@ -170,6 +170,13 @@ fn main() {
                     .unwrap(),
             );
         }
+        Some("orphan") => {
+            #[allow(clippy::zombie_processes)]
+            process::Command::new(&arguments[1])
+                .args(&arguments[2..])
+                .spawn()
+                .unwrap();
+        }
         Some("server") => {
             let _worker = (!arguments[1].is_empty()).then(|| {
                 process::Command::new(env::current_exe().unwrap())

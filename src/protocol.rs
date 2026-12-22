@@ -403,6 +403,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub utilization: Vec<crate::utilization::Hour>,
     pub legacy: Vec<Identity>,
+    #[serde(default)]
+    pub reaped: u64,
     pub jobs: Vec<Job>,
 }
 

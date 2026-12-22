@@ -4,6 +4,7 @@ pub mod coordinator;
 pub mod estimate;
 pub mod install;
 pub mod native_server;
+pub mod orphans;
 pub mod platform;
 pub mod protocol;
 pub mod recovery;
