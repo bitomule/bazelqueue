@@ -224,6 +224,7 @@ pub struct Monitor {
     swap_at: Option<u64>,
     overloaded: bool,
     swapping: bool,
+    swap_growing: bool,
     pub signals: Signals,
 }
 
@@ -237,6 +238,9 @@ impl Monitor {
             .push_counter(sample.at_ms, sample.swap_out_bytes);
         let growth = self.swap_used.push(sample.at_ms, sample.swap_used_mib);
         let threshold = config.swap_thrashing_mib_per_min as f64;
+        if let Some(rate) = growth {
+            self.swap_growing = rate > threshold;
+        }
         if [output, growth]
             .iter()
             .flatten()
@@ -277,10 +281,10 @@ impl Monitor {
             Some(Limit::SwapUnavailable)
         } else if let Some(limit) = disk_limit(sample.disk_free_mib, config) {
             Some(limit)
-        } else if self.swapping {
-            Some(Limit::Swapping)
         } else if sample.memory_pressure() == Some(MemoryPressure::Critical) {
             Some(Limit::PressureCritical)
+        } else if self.swapping {
+            Some(Limit::Swapping)
         } else if self.overloaded {
             Some(Limit::CpuOverload)
         } else {
@@ -298,6 +302,11 @@ impl Monitor {
 
     pub fn mode(&self) -> Pressure {
         self.signals.limit.map_or(Pressure::Normal, Limit::mode)
+    }
+
+    /// Steady swap-out with flat occupancy is macOS trading old pages; growth is new demand.
+    pub fn swap_growing(&self) -> bool {
+        self.swap_growing
     }
 
     pub fn headroom(&self, config: &Config) -> u64 {
@@ -492,6 +501,7 @@ mod tests {
         assert_eq!(monitor.signals.limit, Some(Limit::Swapping));
         assert_eq!(monitor.mode(), Pressure::Constrained);
         assert_eq!(monitor.signals.swap_growth_mib_per_min, Some(1020.0));
+        assert!(monitor.swap_growing());
         let plateau = 9000 + 60 * 17;
         monitor.update(measured(91_000, plateau), &config);
         assert_eq!(monitor.signals.limit, Some(Limit::Swapping));
@@ -523,6 +533,7 @@ mod tests {
         next.swap_out_bytes = Some(65 * 1_048_576);
         monitor.update(next, &config);
         assert_eq!(monitor.signals.limit, Some(Limit::Swapping));
+        assert!(!monitor.swap_growing());
     }
     #[test]
     fn a_pause_between_swap_bursts_is_not_recovery() {
@@ -556,6 +567,19 @@ mod tests {
             );
         }
         assert_eq!(monitor.mode(), Pressure::Normal);
+    }
+    #[test]
+    fn critical_pressure_outranks_swapping() {
+        let config = Config::default();
+        let mut monitor = settled(&config, 1);
+        let mut next = sample(2000, 4, 0);
+        next.swap_out_bytes = Some(200 * 1_048_576);
+        monitor.update(next.clone(), &config);
+        assert_eq!(monitor.signals.limit, Some(Limit::PressureCritical));
+        next.at_ms = 3000;
+        next.pressure = Some(2);
+        monitor.update(next, &config);
+        assert_eq!(monitor.signals.limit, Some(Limit::Swapping));
     }
     #[test]
     fn exact_threshold_is_not_swapping() {

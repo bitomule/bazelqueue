@@ -18,6 +18,31 @@ pub enum Pressure {
 /// How many later jobs of unknown duration may start ahead of one that does not fit.
 const MAX_PASSES: u32 = 4;
 
+/// Longest a build waits for swap to stop growing before it only needs free memory.
+const SWAP_WAIT_MS: u64 = 10 * 60_000;
+
+/// The queued build that may start as the second one while macOS swaps.
+fn second_while_swapping(jobs: &[Job], capacity: &Capacity) -> Option<usize> {
+    if capacity.limit != Some(Limit::Swapping) {
+        return None;
+    }
+    let mut holding = jobs.iter().filter(|job| job.holds_metered_capacity());
+    let running = holding.next()?;
+    if holding.next().is_some() || !running.holds_build_capacity() {
+        return None;
+    }
+    waiting_order(jobs).into_iter().find(|index| {
+        let job = &jobs[*index];
+        !running.request.budget.exclusive
+            && !job.request.budget.exclusive
+            && !running.request.shares_lane(&job.request)
+            && (!capacity.swap_growing
+                || job
+                    .queued_at_ms
+                    .is_some_and(|queued| capacity.now_ms.saturating_sub(queued) >= SWAP_WAIT_MS))
+    })
+}
+
 pub fn admission_budget(config: &Config, pressure: Pressure) -> Budget {
     match pressure {
         Pressure::Constrained => config.constrained_budget(),
@@ -95,6 +120,7 @@ pub struct Capacity {
     /// Unix milliseconds the decision is made at; never read from a clock here.
     pub now_ms: u64,
     pub limit: Option<Limit>,
+    pub swap_growing: bool,
 }
 
 impl Capacity {
@@ -172,6 +198,20 @@ pub fn allocate_queued(jobs: &mut [Job], config: &Config, capacity: &Capacity) {
             .saturating_sub(capacity.run_memory_mib)
             .min(capacity.new_memory_mib)
             .max(256);
+    }
+    if let Some(index) = second_while_swapping(jobs, capacity) {
+        if jobs[index].request.command == "exec" {
+            return;
+        }
+        let budget = &mut jobs[index].request.budget;
+        let (cpu, memory_mib) = budget
+            .estimate
+            .map_or((limit.cpu, limit.memory_mib), |estimate| {
+                (estimate.cpu, estimate.memory_mib)
+            });
+        budget.cpu = cpu.clamp(1, limit.cpu);
+        budget.memory_mib = memory_mib.clamp(256, limit.memory_mib);
+        return;
     }
     let active_cpu: u32 = jobs
         .iter()
@@ -509,6 +549,24 @@ pub fn grants(jobs: &[Job], config: &Config, capacity: &Capacity) -> Grants {
         .filter(|job| job.holds_build_capacity())
         .collect();
     let mut load = Load::of(active.iter().copied(), capacity);
+    if let Some(index) = second_while_swapping(jobs, capacity) {
+        let job = &jobs[index];
+        if capacity.fresh_mib(job) <= capacity.new_memory_mib
+            && load
+                .memory_mib
+                .saturating_add(job.request.budget.memory_mib)
+                <= config.memory_capacity_mib
+            && !maintained
+                .iter()
+                .any(|other| other.shares_lane(&job.request))
+        {
+            chosen.push(job.sequence);
+        }
+        return Grants {
+            chosen,
+            ..Grants::default()
+        };
+    }
     let mut fresh_memory = 0_u64;
     // Free memory is a cautious figure: with nothing of ours running, one build
     // may start on it, or big apps would stop the queue for good.
@@ -717,6 +775,8 @@ pub fn waiting(
         capacity.pressure,
         Pressure::Constrained | Pressure::Overloaded
     ) && jobs.iter().any(|other| other.holds_metered_capacity())
+        && second_while_swapping(jobs, capacity)
+            .is_none_or(|index| jobs[index].sequence != job.sequence)
     {
         (
             if disk {
@@ -824,6 +884,7 @@ mod tests {
             reason: None,
             now_ms: 0,
             limit: None,
+            swap_growing: false,
         }
     }
     fn config() -> Config {
@@ -1178,6 +1239,7 @@ mod tests {
                 new_memory_mib: monitor.headroom(&config),
                 reason: monitor.signals.reason.clone(),
                 limit: monitor.signals.limit,
+                swap_growing: monitor.swap_growing(),
                 ..capacity()
             };
             for job in jobs.iter_mut().filter(|job| job.state == "queued") {
@@ -1483,6 +1545,104 @@ mod tests {
         assert!(eligible(&jobs, &config(), &constrained()).is_empty());
         jobs[0].fast = FastLane::Admitted;
         assert!(eligible(&jobs, &config(), &constrained()).is_empty());
+    }
+    #[test]
+    fn while_macos_swaps_a_second_build_starts_if_memory_is_free_and_swap_is_steady_or_it_waited_long()
+     {
+        const WAITED: u64 = SWAP_WAIT_MS;
+        // waited, swap growing, limit, free MiB, running builds -> starts, reason while it waits
+        let swapping = Limit::Swapping;
+        for (waited, growing, limit, free, running, starts, why) in [
+            (0, false, swapping, 1024, 1, true, ""),
+            (
+                0,
+                false,
+                swapping,
+                1023,
+                1,
+                false,
+                "waiting for free memory",
+            ),
+            (
+                WAITED - 1,
+                true,
+                swapping,
+                1024,
+                1,
+                false,
+                "macOS is swapping",
+            ),
+            (WAITED, true, swapping, 1024, 1, true, ""),
+            (
+                WAITED,
+                true,
+                swapping,
+                1023,
+                1,
+                false,
+                "waiting for free memory",
+            ),
+            (WAITED, true, swapping, 1024, 2, false, "macOS is swapping"),
+            (
+                WAITED,
+                false,
+                Limit::DiskLow,
+                1024,
+                1,
+                false,
+                "low disk space",
+            ),
+            (
+                WAITED,
+                false,
+                Limit::PressureCritical,
+                1024,
+                1,
+                false,
+                "memory pressure (critical)",
+            ),
+        ] {
+            let mut jobs: Vec<_> = (1..=running)
+                .map(|sequence| job(sequence, &format!("busy-{sequence}"), 1, false, "running"))
+                .collect();
+            let mut waiting = managed(9, "b");
+            waiting.queued_at_ms = Some(0);
+            jobs.push(waiting);
+            let capacity = Capacity {
+                limit: Some(limit),
+                reason: Some(limit.reason().into()),
+                new_memory_mib: free,
+                now_ms: waited,
+                swap_growing: growing,
+                ..constrained()
+            };
+            allocate_queued(&mut jobs, &config(), &capacity);
+            let row = format!("{waited} {growing} {limit:?} {free} {running}");
+            let expected = if starts { vec![9] } else { vec![] };
+            assert_eq!(eligible(&jobs, &config(), &capacity), expected, "{row}");
+            if starts {
+                let budget = &jobs.last().unwrap().request.budget;
+                assert_eq!(*budget, config().constrained_budget(), "{row}");
+            } else {
+                assert_eq!(reason(jobs.last().unwrap(), &jobs, &capacity), why, "{row}");
+            }
+        }
+    }
+    #[test]
+    fn a_long_swap_wait_never_shares_a_workspace_or_the_machine_of_opaque_work() {
+        let late = Capacity {
+            limit: Some(Limit::Swapping),
+            now_ms: SWAP_WAIT_MS,
+            ..constrained()
+        };
+        for (lane, running_opaque, queued_opaque) in
+            [("a", false, false), ("b", true, false), ("b", false, true)]
+        {
+            let mut queued = job(2, lane, 1, queued_opaque, "queued");
+            queued.queued_at_ms = Some(0);
+            let jobs = vec![job(1, "a", 1, running_opaque, "running"), queued];
+            assert!(eligible(&jobs, &config(), &late).is_empty());
+        }
     }
     fn constrained() -> Capacity {
         Capacity {

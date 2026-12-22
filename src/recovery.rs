@@ -209,6 +209,7 @@ mod tests {
                     reason: None,
                     now_ms: 0,
                     limit: None,
+                    swap_growing: false,
                 };
                 assert!(scheduler::eligible(&jobs, &config, &capacity).is_empty());
                 let Decision::Finish(reason) = decide(&jobs[0], observation(native)) else {

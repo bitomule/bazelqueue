@@ -366,7 +366,7 @@ promised to active reservations.
 | Free disk below half of `disk_safety_mib` | Wait |
 | Free disk below `disk_safety_mib` | One smaller build, only with nothing else of the queue running |
 | A memory, swap or disk sensor without data | Wait |
-| macOS writes to swap, or swap grows, faster than `swap_thrashing_mib_per_min` over 60 seconds | One smaller build, only with nothing else of the queue running |
+| macOS writes to swap, or swap grows, faster than `swap_thrashing_mib_per_min` over 60 seconds | One smaller build, only with nothing else of the queue running. A second one may start if its memory is free and swap is not growing, or once it has waited 10 minutes |
 | Critical pressure | One smaller build, only with nothing else of the queue running |
 | High CPU load | Half the capacity: one large build or two small ones, each with at least `worker_instances` CPUs |
 | Warning pressure | No effect beyond the free memory a build needs |

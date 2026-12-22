@@ -223,6 +223,7 @@ pub fn replay(history: &[Run], scenario: Scenario) -> Outcome {
                 reason: None,
                 now_ms: millis(now),
                 limit: None,
+                swap_growing: false,
             };
             let mut progressed = false;
             let open = scenario.improved || pressure == Pressure::Normal;
