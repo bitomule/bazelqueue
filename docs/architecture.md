@@ -182,7 +182,7 @@ execution; lowering settings drains active work. Monitor reports one typed
 `Limit`; the display reason derives from it and no decision reads text. A limit
 that waiting cannot clear must not stop the queue. CPU overload admits new work
 while the reservations stay below half the capacity, each with at least
-`worker_instances` CPUs. Swapping, critical pressure and compressed memory at a quarter of the RAM or more (macOS can still report normal pressure there) admit one managed build
+`worker_instances` CPUs. Swapping and critical pressure admit one managed build
 with the reduced budget, only with no metered job holding capacity, and opaque work
 waits. Free disk below `disk_safety_mib` does the same, because swap that macOS keeps
 for hours can hold it there. Free disk below half of it and any memory, swap or disk
@@ -310,3 +310,11 @@ chain until `setup` commits; it then replaces a coordinator whose version or
 executable differs from the installed one, so the configuration it wrote is
 loaded by the matching release. Incompatible future protocols fail closed; automatic cross-protocol drain
 and restart is not claimed by this release.
+
+Once a minute, off the scheduler's thread, the coordinator ends the processes a
+dead build left behind. A process qualifies only when all of this holds: its
+parent is gone (its parent is pid 1), its executable was built under an output
+base (`<base>/execroot/.../bazel-out/...`, sandboxed or not) and that base has no
+live server in `server/server.pid.txt`. A server file that cannot be read or
+parsed counts as a live server. The identity is verified again right before the
+signal, and the snapshot counts what was ended.

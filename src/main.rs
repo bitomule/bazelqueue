@@ -330,6 +330,10 @@ fn show(event: Event, json: bool) -> Result<()> {
         if let Some(day) = bazelqueue::utilization::Day::of(&snapshot.utilization).describe() {
             println!("{day}");
         }
+        println!(
+            "Closed {} orphaned build processes since the coordinator started",
+            snapshot.reaped
+        );
         for owner in snapshot.legacy {
             println!("legacy {} draining", owner.pid);
         }

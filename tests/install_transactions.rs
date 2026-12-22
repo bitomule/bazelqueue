@@ -156,6 +156,7 @@ impl Fixture {
                             cpu_capacity: 1,
                             memory_capacity_mib: 1024,
                             legacy: vec![],
+                            reaped: 0,
                             jobs: vec![],
                         },
                     },

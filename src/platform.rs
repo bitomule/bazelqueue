@@ -74,6 +74,44 @@ pub fn identity(pid: u32) -> Option<Identity> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Process {
+    pub identity: Identity,
+    pub parent: Option<u32>,
+    pub executable: PathBuf,
+}
+
+fn listed(only: ProcessesToUpdate<'_>) -> Vec<Process> {
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        only,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+    );
+    system
+        .processes()
+        .iter()
+        .filter_map(|(pid, process)| {
+            Some(Process {
+                identity: identity(pid.as_u32())?,
+                parent: process.parent().map(Pid::as_u32),
+                executable: process.exe()?.into(),
+            })
+        })
+        .collect()
+}
+
+/// Every live process whose executable this user can see.
+pub fn processes() -> Vec<Process> {
+    listed(ProcessesToUpdate::All)
+}
+
+pub fn process(pid: u32) -> Option<Process> {
+    listed(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]))
+        .into_iter()
+        .find(|process| process.identity.pid == pid)
+}
+
 pub fn current_identity() -> Result<Identity> {
     identity(std::process::id()).context("cannot verify own process identity")
 }

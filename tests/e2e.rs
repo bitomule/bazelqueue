@@ -2351,6 +2351,68 @@ fn until_within(limit: Duration, mut condition: impl FnMut() -> bool) {
 }
 
 #[test]
+fn only_processes_a_dead_build_left_behind_are_closed() {
+    let harness = Harness::new(1);
+    let state = &harness.paths.root;
+    let install = |relative: &str| {
+        let path = state.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_fixture-backend"), &path).unwrap();
+        path
+    };
+    let dead = install("dead/execroot/_main/bazel-out/opt/bin/accept");
+    let live = install("live/execroot/_main/bazel-out/opt/bin/accept");
+    let foreign = install("tools/accept");
+    fs::create_dir_all(state.join("live/server")).unwrap();
+    fs::write(
+        state.join("live/server/server.pid.txt"),
+        std::process::id().to_string(),
+    )
+    .unwrap();
+
+    let socket = harness.sockets.path().join("orphans.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let start = |program: &Path, orphaned: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fixture-backend"));
+        if orphaned {
+            command.arg("orphan").arg(program);
+        } else {
+            command = Command::new(program);
+        }
+        let child = command.arg("hold").arg(&socket).spawn().unwrap();
+        (KillOnDrop(child), Harness::accepted(&listener))
+    };
+    let mut running_build = start(&dead, false);
+    let mut with_server = start(&live, true);
+    let mut not_bazel = start(&foreign, true);
+    for launcher in [&mut with_server, &mut not_bazel] {
+        assert!(launcher.0.0.wait().unwrap().success());
+    }
+    let (mut launcher, mut left_behind) = start(&dead, true);
+    assert!(launcher.0.wait().unwrap().success());
+
+    left_behind
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    assert_eq!(left_behind.read(&mut [0]).unwrap(), 0, "still running");
+    until(|| harness.snapshot().is_some_and(|s| s.reaped == 1));
+    for (name, (_, stream)) in [
+        ("a running build", &mut running_build),
+        ("a base with a server", &mut with_server),
+        ("a program outside Bazel", &mut not_bazel),
+    ] {
+        stream.set_nonblocking(true).unwrap();
+        let error = stream.read(&mut [0]).expect_err(name);
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{name}");
+    }
+    let status = harness.command().arg("status").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("Closed 1 orphaned build processes"),
+        "{status:?}"
+    );
+}
+
+#[test]
 fn established_clients_counts_the_command_port_and_not_outbound_connections() {
     let root = common::sockets();
     let listener = UnixListener::bind(root.path().join("tcp.sock")).unwrap();
