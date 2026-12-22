@@ -824,6 +824,30 @@ fn growing_swap_lets_one_reduced_build_start_and_keeps_the_next_waiting() {
 }
 
 #[test]
+fn steady_swapping_lets_a_second_build_start_when_its_memory_is_free() {
+    let mut harness = Harness::new(2);
+    let sensor = harness.paths.root.join("resources.json");
+    let write = |out_mib: u64, at_ms: u64| {
+        let sample = serde_json::json!({"at_ms":at_ms,"pressure":2,"total_mib":18432,"available_mib":12000,"swap_in_bytes":0,"swap_out_bytes":out_mib * 1_048_576,"swap_used_mib":29000,"disk_free_mib":1048576});
+        platform::atomic_write(&sensor, &serde_json::to_vec(&sample).unwrap()).unwrap()
+    };
+    let limit = |s: &Snapshot| s.resources.as_ref().and_then(|r| r.limit);
+    write(0, 100_000);
+    harness.wait(|s| s.pressure == "warning");
+    write(0, 101_000);
+    harness.wait(|s| s.pressure == "warning" && limit(s).is_none());
+    write(1024, 102_000);
+    harness.wait(|s| limit(s) == Some(Limit::Swapping) && s.constrained.is_some());
+    let first = harness.spawn_hold("first");
+    let mut running = Harness::accepted(&first);
+    let second = harness.spawn_hold("second");
+    let mut parallel = Harness::accepted(&second);
+    harness.wait(|s| limit(s) == Some(Limit::Swapping));
+    running.write_all(b"F").unwrap();
+    parallel.write_all(b"F").unwrap();
+}
+
+#[test]
 fn low_disk_holds_a_build_until_space_returns() {
     let mut harness = Harness::new(1);
     let sensor = harness.paths.root.join("resources.json");

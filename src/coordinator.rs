@@ -1205,6 +1205,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                 reason: monitor.signals.reason.clone(),
                 now_ms: unix_ms(),
                 limit: monitor.signals.limit,
+                swap_growing: monitor.swap_growing(),
             };
             let connected = |job: &&Job| {
                 job.state != "queued"
