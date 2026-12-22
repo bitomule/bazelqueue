@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.21](https://github.com/bitomule/bazelqueue/compare/v0.1.20...v0.1.21) - 2026-12-22
+
+### Added
+
+- stop admitting at a quarter of RAM compressed; setup --dry-run and undo ([#67](https://github.com/bitomule/bazelqueue/pull/67))
+
+### Fixed
+
+- let a second build start while macOS swaps if its memory is free ([#69](https://github.com/bitomule/bazelqueue/pull/69))
+- end orphaned build processes; drop the compressed memory limit ([#68](https://github.com/bitomule/bazelqueue/pull/68))
+
+### Internal
+
+- run clippy and rustfmt in the Bazel build with a pinned Rust toolchain ([#65](https://github.com/bitomule/bazelqueue/pull/65))
+
 ## [0.1.20](https://github.com/bitomule/bazelqueue/compare/v0.1.19...v0.1.20) - 2026-12-14
 
 ### Fixed
