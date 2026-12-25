@@ -118,7 +118,7 @@ pub fn inspect(args: Vec<OsString>, cwd: &Path, config: &Config) -> Invocation {
     });
     let supported = version
         .as_deref()
-        .is_some_and(|version| matches!(version.trim(), "8.4.2" | "9.2.0"));
+        .is_some_and(|version| matches!(version.trim(), "8.4.2" | "9.2.0" | "9.4.0"));
     let opaque = args
         .iter()
         .take_while(|arg| arg.as_os_str() != OsStr::new("--"))
