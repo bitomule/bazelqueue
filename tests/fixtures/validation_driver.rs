@@ -164,11 +164,12 @@ fn run() -> Result<()> {
 
 fn controller() -> Result<()> {
     let backend = env::var_os("BAZELQUEUE_TEST_BAZEL").context("set BAZELQUEUE_TEST_BAZEL")?;
+    let expected = env::var("BAZELQUEUE_TEST_VERSION").context("set BAZELQUEUE_TEST_VERSION")?;
     let version = Command::new(&backend).arg("--version").output()?;
     ensure!(
         version.status.success()
-            && String::from_utf8_lossy(&version.stdout).trim() == "bazel 9.2.0",
-        "the controller regression requires the official Bazel 9.2.0 binary"
+            && String::from_utf8_lossy(&version.stdout).trim() == format!("bazel {expected}"),
+        "the controller regression requires the official Bazel {expected} binary"
     );
     let root = env::current_dir()?;
     let workspace = PathBuf::from(env::var_os("TEST_TMPDIR").context("run through Bazel")?)

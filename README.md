@@ -450,7 +450,7 @@ checks free disk space.
 | Area | Support |
 |---|---|
 | Distribution | macOS **Apple Silicon**, via Homebrew. |
-| Managed resource policy and native recovery | Validated on **Bazel 8.4.2 and 9.2.0**. |
+| Managed resource policy and native recovery | Validated on **Bazel 8.4.2, 9.2.0 and 9.4.0**. |
 | Unsupported versions and complex overrides | Original arguments under exclusive compatibility admission. |
 | `bazel run --script_path` / `--norun` | Preserve native behavior. |
 | Process scope | Calls through the activated PATH or explicit `exec`, for the same user. |
@@ -471,7 +471,7 @@ and any limitations are recorded in the validation evidence below.
 | Process E2E | 73 | FIFO/rank, footprint of a server tree, per-job waits, action memory advice, priority overtaking, warning parallelism, pressure/swap recovery, cancellation, restart, raw argument bytes, retained executables and failure diagnostics. |
 | Installation | 17 | Interrupted setup, rollback, upgrades, original backups and shell activation. |
 | Interactive PTY | 3 | Terminal input, Ctrl-C and Ctrl-Z/fg in a real shell. |
-| Native Bazel | 14 per version | Parallel held actions under warning, paused guardians, interrupted retirement, orphan recovery and run handoff; matrix: 8.4.2 and 9.2.0. |
+| Native Bazel | 14 per version | Parallel held actions under warning, paused guardians, interrupted retirement, orphan recovery and run handoff; matrix: 8.4.2, 9.2.0 and 9.4.0. |
 
 We deleted the original frontend executable during a live build and restarted
 the coordinator; retained ownership and native run handoff still completed.

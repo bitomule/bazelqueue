@@ -612,7 +612,7 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
                     };
                     if invocation.managed
                         && !server.as_ref().is_some_and(|server| {
-                            matches!(server.version.as_str(), "8.4.2" | "9.2.0")
+                            matches!(server.version.as_str(), "8.4.2" | "9.2.0" | "9.4.0")
                         })
                     {
                         invocation.managed = false;
