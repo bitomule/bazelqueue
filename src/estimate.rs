@@ -224,9 +224,7 @@ fn warm<T: Copy>(command: Option<&str>, samples: &[T]) -> Vec<T> {
 }
 
 pub fn budget(config: &Config, invocation: &Invocation, usage: &Usage) -> Option<Budget> {
-    if !invocation.managed
-        || protocol::admission(invocation.command.as_deref().unwrap_or("unknown"))
-            != Admission::Metered
+    if !invocation.managed || protocol::admission(invocation.queue_command()) != Admission::Metered
     {
         return None;
     }

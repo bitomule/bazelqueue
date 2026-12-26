@@ -294,3 +294,29 @@ Scheduler tests on virtual time, without loading the machine:
 | The 15 December queue at minute 29 | Nothing starts ("6 free CPU stayed idle") | Runs of 2 and 3 CPU start; the 9 CPU job starts when the test ends |
 | 60 runs of 2 CPU arriving every 3 minutes, each running twice its prediction | With every running job allowed to stretch the shadow time, the 9 CPU job starts at minute 198 | It starts by minute 43: the 30-minute blocker plus one run |
 
+
+## `bazel mod` queries without a reservation, 26 December 2026
+
+Seven days of run summaries: ten `bazel mod` calls waited 63 minutes in total to
+run about five (worst: 1,302 s of queue for a 39 s run), while `query`, `cquery`
+and `info` waited none. `mod` resolves external dependencies and can run module
+extensions, so its memory was measured before admitting it without a
+reservation.
+
+Bazel 8.4.2 in `--batch` mode (client and server in one process tree) on an
+11-CPU, 18 GiB Mac, three workspaces copied from `HEAD`, each call with an empty
+output base, repository cache and HOME: the worst case, since every dependency is
+fetched and every extension evaluated. Peak resident memory of the whole process
+tree, sampled every 100 ms:
+
+| Call | Workspace A (Rust) | Workspace B (Rust and Swift) | Workspace C (iOS app) |
+|---|---|---|---|
+| `query //...` (already unmetered) | 895 MiB | 435 MiB | 345 MiB |
+| `mod graph` | 426 MiB | 487 MiB | 387 MiB |
+| `mod graph --extension_info=all` | 321 MiB | 445 MiB | 363 MiB |
+| `mod dump_repo_mapping` | 208 MiB | 268 MiB | 318 MiB |
+
+The `mod` calls took 7 to 28 s and every one stayed below 500 MiB, under the
+highest `query`, so the query types are admitted like `query`. The other query
+types share the dependency resolution measured here and were not measured one by
+one. `mod tidy` writes MODULE.bazel and was left as it was.
