@@ -147,8 +147,24 @@ pub enum Admission {
 
 pub fn admission(command: &str) -> Admission {
     match command {
-        "info" | "query" | "cquery" | "aquery" | "help" | "version" | "canonicalize-flags"
-        | "analyze-profile" | "dump" | "license" => Admission::Immediate,
+        "info"
+        | "query"
+        | "cquery"
+        | "aquery"
+        | "help"
+        | "version"
+        | "canonicalize-flags"
+        | "analyze-profile"
+        | "dump"
+        | "license"
+        | "mod graph"
+        | "mod deps"
+        | "mod path"
+        | "mod all_paths"
+        | "mod explain"
+        | "mod show_repo"
+        | "mod show_extension"
+        | "mod dump_repo_mapping" => Admission::Immediate,
         "clean" | "shutdown" => Admission::Maintenance,
         _ => Admission::Metered,
     }

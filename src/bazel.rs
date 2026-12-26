@@ -192,6 +192,34 @@ pub fn inspect(args: Vec<OsString>, cwd: &Path, config: &Config) -> Invocation {
     }
 }
 
+impl Invocation {
+    /// The command the queue admits: a `mod` query carries its query type, while
+    /// `mod tidy`, which rewrites MODULE.bazel, stays a bare `mod`.
+    pub fn queue_command(&self) -> &str {
+        let command = self.command.as_deref().unwrap_or("unknown");
+        if command != "mod" {
+            return command;
+        }
+        let rest = &self.args[self.command_index.map_or(0, |index| index + 1)..];
+        if rest.iter().any(|arg| arg == "tidy") {
+            return command;
+        }
+        rest.iter()
+            .find_map(|arg| match arg.to_str()? {
+                "graph" => Some("mod graph"),
+                "deps" => Some("mod deps"),
+                "path" => Some("mod path"),
+                "all_paths" => Some("mod all_paths"),
+                "explain" => Some("mod explain"),
+                "show_repo" => Some("mod show_repo"),
+                "show_extension" => Some("mod show_extension"),
+                "dump_repo_mapping" => Some("mod dump_repo_mapping"),
+                _ => None,
+            })
+            .unwrap_or(command)
+    }
+}
+
 fn numeric_limit(invocation: &Invocation, name: &str, cap: u64) -> u64 {
     let mut limit = cap;
     let start = invocation.command_index.map_or(0, |index| index + 1);
@@ -511,6 +539,7 @@ pub fn parse_info(stdout: &[u8]) -> Option<(PathBuf, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Admission;
     #[test]
     fn event_files_are_added_only_where_no_caller_or_bazelrc_chose_one() {
         let root = tempfile::tempdir().unwrap();
@@ -603,6 +632,39 @@ mod tests {
         assert_eq!(invocation.command.as_deref(), Some("test"));
         assert_eq!(invocation.args, args);
         assert_eq!(invocation.startup.len(), 2);
+    }
+    #[test]
+    fn mod_queries_are_admitted_at_once_and_mod_tidy_is_not() {
+        let admitted = |args: &[&str]| {
+            let invocation = inspect(
+                args.iter().map(OsString::from).collect(),
+                Path::new("/tmp"),
+                &Config::default(),
+            );
+            crate::protocol::admission(invocation.queue_command())
+        };
+        for query in [
+            &["mod", "graph"][..],
+            &["mod", "deps", "<root>"],
+            &["mod", "path", "rules_cc"],
+            &["mod", "all_paths", "rules_cc"],
+            &["mod", "explain", "rules_cc"],
+            &["mod", "show_repo", "@rules_cc"],
+            &["mod", "show_extension", "@a//:e.bzl%e"],
+            &["mod", "dump_repo_mapping", ""],
+            &["--batch", "mod", "--output", "json", "graph"],
+        ] {
+            assert_eq!(admitted(query), Admission::Immediate, "{query:?}");
+        }
+        for writer in [
+            &["mod", "tidy"][..],
+            &["mod", "--enable_bzlmod", "tidy"],
+            &["mod", "--from", "graph", "tidy"],
+            &["mod"],
+            &["mod", "unknown_query"],
+        ] {
+            assert_eq!(admitted(writer), Admission::Metered, "{writer:?}");
+        }
     }
     #[test]
     fn client_only_version_and_help_are_named() {

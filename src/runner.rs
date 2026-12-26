@@ -493,10 +493,7 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
     let command = if generic {
         "exec".to_owned()
     } else {
-        invocation
-            .command
-            .clone()
-            .unwrap_or_else(|| "unknown".into())
+        invocation.queue_command().to_owned()
     };
     let immediate = protocol::admission(&command) == Admission::Immediate;
     let workspace = crate::config::workspace(&cwd);
@@ -996,7 +993,7 @@ pub fn initial_budget(config: &Config, invocation: &bazel::Invocation, generic: 
         return config.budget(false);
     }
     config.request_budget(
-        protocol::admission(invocation.command.as_deref().unwrap_or("unknown")),
+        protocol::admission(invocation.queue_command()),
         invocation.managed,
     )
 }

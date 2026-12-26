@@ -274,7 +274,12 @@ servers yield preparation capacity rather than monopolizing the queue. Opaque
 invocations retain arguments with exclusive admission. Read-only and utility
 commands (info, query, cquery, aquery, help, version, canonicalize-flags,
 analyze-profile, dump, license) are unmetered and admitted at once; Bazel's own
-server lock still orders them within one output base. clean and shutdown are
+server lock still orders them within one output base. The `mod` query types
+(graph, deps, path, all_paths, explain, show_repo, show_extension,
+dump_repo_mapping) are admitted the same way and show up as `mod graph` and so
+on. `mod tidy`, which rewrites MODULE.bazel, and any `mod` call without a known
+query type keep exclusive admission
+([measurement](admission-measurements.md#bazel-mod-queries-without-a-reservation-26-december-2026)). clean and shutdown are
 unmetered maintenance: they wait only for their own workspace and output base.
 A queued managed build or test may be checked once in a fast-lane slot before
 its turn: at most `fast_lane_slots` at a time, each reserving the worker count in
