@@ -78,7 +78,10 @@ pub fn identity(pid: u32) -> Option<Identity> {
 pub struct Process {
     pub identity: Identity,
     pub parent: Option<u32>,
+    /// The path as it was executed: relative for a Bazel action.
     pub executable: PathBuf,
+    /// Survives the deletion of the folder.
+    pub cwd: Option<PathBuf>,
 }
 
 fn listed(only: ProcessesToUpdate<'_>) -> Vec<Process> {
@@ -86,7 +89,9 @@ fn listed(only: ProcessesToUpdate<'_>) -> Vec<Process> {
     system.refresh_processes_specifics(
         only,
         true,
-        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        ProcessRefreshKind::nothing()
+            .with_exe(UpdateKind::Always)
+            .with_cwd(UpdateKind::Always),
     );
     system
         .processes()
@@ -96,6 +101,7 @@ fn listed(only: ProcessesToUpdate<'_>) -> Vec<Process> {
                 identity: identity(pid.as_u32())?,
                 parent: process.parent().map(Pid::as_u32),
                 executable: process.exe()?.into(),
+                cwd: process.cwd().map(Into::into),
             })
         })
         .collect()
