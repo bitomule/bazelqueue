@@ -2,7 +2,7 @@ use std::{
     env, fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::{ffi::OsStrExt, net::UnixStream},
+    os::unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     path::Path,
     process, thread,
     time::Duration,
@@ -169,6 +169,17 @@ fn main() {
                     .parse()
                     .unwrap(),
             );
+        }
+        // One level of a build action: in its own process group, waiting on the next.
+        Some("wrap") => {
+            let mut connection = UnixStream::connect(&arguments[1]).unwrap();
+            connection.write_all(b"R").unwrap();
+            let status = process::Command::new(&arguments[2])
+                .args(&arguments[3..])
+                .process_group(0)
+                .status()
+                .unwrap();
+            process::exit(status.code().unwrap_or(1));
         }
         Some("orphan") => {
             #[allow(clippy::zombie_processes)]

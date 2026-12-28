@@ -321,9 +321,24 @@ loaded by the matching release. Incompatible future protocols fail closed; autom
 and restart is not claimed by this release.
 
 Once a minute, off the scheduler's thread, the coordinator ends the processes a
-dead build left behind. A process qualifies only when all of this holds: its
-parent is gone (its parent is pid 1), its executable was built under an output
-base (`<base>/execroot/.../bazel-out/...`, sandboxed or not) and that base has no
-live server in `server/server.pid.txt`. A server file that cannot be read or
-parsed counts as a live server. The identity is verified again right before the
-signal, and the snapshot counts what was ended.
+dead build left behind. A process qualifies only when its parent is gone (its
+parent is pid 1), the output base it was working for has no live server in
+`server/server.pid.txt`, and that base is known in one of two ways:
+
+- **A build product** was executed from under it
+  (`<base>/execroot/.../bazel-out/...`, sandboxed or not). Bazel starts actions by
+  a relative `bazel-out/...` path, which is resolved against the working folder.
+- **A tool of an install base** (`install/<32 hex digits>/`, such as
+  `process-wrapper`), which lives outside every output base, is working inside one
+  of its execroots.
+
+macOS keeps reporting the working folder and the executed path after they are
+deleted, so a removed output base does not hide its processes. An install base tool
+runs one action, so everything below it ends with it; a build product ends alone,
+and a build product it leaves behind qualifies on the next pass. A server file that
+cannot be read or parsed counts as a live server. The identity is verified again
+right before the signal, and the snapshot counts the orphans ended, not what hung
+from them.
+
+Stall detection and recovery do not reach these processes: both look only at jobs
+the queue still holds.

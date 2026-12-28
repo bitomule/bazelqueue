@@ -2436,6 +2436,97 @@ fn only_processes_a_dead_build_left_behind_are_closed() {
     );
 }
 
+/// The chain a Bazel action leaves running: a tool of the install base, far from
+/// the output base, over build products it starts by their relative paths.
+#[test]
+fn a_build_action_left_behind_is_closed_after_its_output_base_is_deleted() {
+    let harness = Harness::new(1);
+    let state = &harness.paths.root;
+    let install = |relative: &str| {
+        let path = state.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_fixture-backend"), &path).unwrap();
+        path
+    };
+    let launcher = install("root/install/0123456789abcdef0123456789abcdef/process-wrapper");
+    let foreign = install("tools/server");
+    for base in ["dead", "live"] {
+        install(&format!(
+            "{base}/execroot/_main/bazel-out/bin/process_wrapper"
+        ));
+        install(&format!(
+            "{base}/execroot/_main/bazel-out/bin/clippy-driver"
+        ));
+        fs::create_dir_all(state.join(base).join("server")).unwrap();
+        fs::write(
+            state.join(base).join("server/server.pid.txt"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+    }
+
+    let socket = harness.sockets.path().join("actions.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let start = |base: &str, levels: &[&Path], orphaned: bool| {
+        let mut command = if orphaned {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_fixture-backend"));
+            command.arg("orphan").arg(levels[0]);
+            command
+        } else {
+            Command::new(levels[0])
+        };
+        for level in &levels[1..] {
+            command.arg("wrap").arg(&socket).arg(level);
+        }
+        command
+            .arg("hold")
+            .arg(&socket)
+            .current_dir(state.join(base).join("execroot/_main"));
+        let mut child = command.spawn().unwrap();
+        if orphaned {
+            assert!(child.wait().unwrap().success());
+        }
+        let streams: Vec<_> = levels
+            .iter()
+            .map(|_| {
+                let stream = Harness::accepted(&listener);
+                // macOS rejects this once the peer is gone, so set it while it lives.
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                stream
+            })
+            .collect();
+        (KillOnDrop(child), streams)
+    };
+    let tool = Path::new("bazel-out/bin/process_wrapper");
+    let compiler = Path::new("bazel-out/bin/clippy-driver");
+    let action: &[&Path] = &[&launcher, tool, compiler];
+    let mut running = start("dead", action, false);
+    let mut with_server = start("live", action, true);
+    let mut not_bazel = start("dead", &[&foreign], true);
+    let mut left_behind = start("dead", action, true);
+    let mut without_launcher = start("dead", &[tool], true);
+    // Only the orphaned base loses its server, and its folder with it.
+    fs::remove_dir_all(state.join("dead")).unwrap();
+
+    for stream in left_behind.1.iter_mut().chain(&mut without_launcher.1) {
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0, "still running");
+    }
+    until(|| harness.snapshot().is_some_and(|s| s.reaped == 2));
+    for (name, (_, streams)) in [
+        ("an action of a running server", &mut running),
+        ("an action of a base with a server", &mut with_server),
+        ("a program Bazel did not start", &mut not_bazel),
+    ] {
+        for stream in streams {
+            stream.set_nonblocking(true).unwrap();
+            let error = stream.read(&mut [0]).expect_err(name);
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{name}");
+        }
+    }
+}
+
 #[test]
 fn established_clients_counts_the_command_port_and_not_outbound_connections() {
     let root = common::sockets();
