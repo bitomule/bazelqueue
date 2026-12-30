@@ -15,10 +15,30 @@ use std::{
 };
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq)]
 pub struct Identity {
     pub pid: u32,
     pub birth: String,
+}
+
+impl Identity {
+    /// macOS moves the boot second when it adjusts the clock, while the start time
+    /// the kernel recorded for a process never changes.
+    fn fixed_birth(&self) -> &str {
+        if cfg!(target_os = "macos") {
+            self.birth
+                .split_once(':')
+                .map_or(self.birth.as_str(), |(_, start)| start)
+        } else {
+            &self.birth
+        }
+    }
+}
+
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.fixed_birth() == other.fixed_birth()
+    }
 }
 
 pub fn identity(pid: u32) -> Option<Identity> {
@@ -1401,6 +1421,36 @@ mod vanished_process_tests {
         drop(child.stdin.take());
         child.wait().unwrap();
         assert!(unreadable_shell(&owner, identity(owner.pid)).is_ok());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod boot_clock_tests {
+    use super::*;
+
+    fn moved(identity: &Identity, seconds: i64) -> Identity {
+        let (boot, start) = identity.birth.split_once(':').unwrap();
+        Identity {
+            pid: identity.pid,
+            birth: format!("{}:{start}", boot.parse::<i64>().unwrap() + seconds),
+        }
+    }
+
+    #[test]
+    fn a_process_stays_alive_when_the_clock_moves_the_boot_second() {
+        let own = current_identity().unwrap();
+        assert!(alive(&moved(&own, -1)));
+        assert!(alive(&moved(&own, 1)));
+    }
+
+    #[test]
+    fn a_reused_pid_is_still_another_process() {
+        let own = current_identity().unwrap();
+        let (boot, _) = own.birth.split_once(':').unwrap();
+        assert!(!alive(&Identity {
+            pid: own.pid,
+            birth: format!("{boot}:1:0"),
+        }));
     }
 }
 

@@ -1105,6 +1105,14 @@ pub async fn run(paths: Paths) -> Result<()> {
                         job.state = "cancelled".into();
                         job.code = Some(130);
                         job.reason = Some("guardian disappeared while queued".into());
+                        if let Some((_, reply)) = sessions.get(&job.request.id) {
+                            notify(
+                                reply,
+                                Event::Error {
+                                    message: "guardian disappeared while queued".into(),
+                                },
+                            );
+                        }
                     } else if job.state == "run_phase" {
                         if let Some(child) =
                             job.child.as_ref().filter(|child| platform::alive(child))
