@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.22](https://github.com/bitomule/bazelqueue/compare/v0.1.21...v0.1.22) - 2026-12-30
+
+### Fixed
+
+- keep queued builds when macOS adjusts its clock ([#74](https://github.com/bitomule/bazelqueue/pull/74))
+- end orphaned build actions even after their output base is deleted ([#73](https://github.com/bitomule/bazelqueue/pull/73))
+- admit bazel mod queries at once ([#71](https://github.com/bitomule/bazelqueue/pull/71))
+
 ## [0.1.21](https://github.com/bitomule/bazelqueue/compare/v0.1.20...v0.1.21) - 2026-12-22
 
 ### Added
