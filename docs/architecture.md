@@ -7,7 +7,11 @@ joined into a shell command.
 
 The coordinator owns one per-user lock and Unix socket. Peer UID verification,
 private state directories, bounded framed messages and process birth identities
-prevent independent coordinators or PID-only ownership assumptions. Persistent
+prevent independent coordinators or PID-only ownership assumptions. On macOS a
+birth identity also records the boot second, which moves when the system adjusts
+its clock, so two identities are compared by PID and process start time only. A
+queued request whose guardian is taken for dead while still connected is told so
+and fails instead of waiting for a grant that cannot come. Persistent
 frame buffers survive selected read cancellation. The SQLite journal commits
 reservations before granting them; completed history is bounded.
 

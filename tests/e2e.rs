@@ -472,6 +472,91 @@ fn guardian_death_quarantines_a_still_running_child() {
     next.write_all(b"F").unwrap();
 }
 
+/// Rewrites the identity recorded for the queued job, as the coordinator would find it.
+fn rewrite_queued_owner(harness: &mut Harness, rewrite: impl Fn(&str) -> String) -> String {
+    let snapshot = harness.wait(|s| {
+        s.jobs
+            .iter()
+            .any(|job| job.state == "queued" && job.wait.is_some())
+    });
+    let id = snapshot
+        .jobs
+        .iter()
+        .find(|job| job.state == "queued")
+        .unwrap()
+        .request
+        .id
+        .clone();
+    let store = bazelqueue::store::Store::open(&harness.paths).unwrap();
+    let mut job = store
+        .jobs()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.request.id == id)
+        .unwrap();
+    job.request.owner.birth = rewrite(&job.request.owner.birth);
+    store.save(&job).unwrap();
+    id
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_clock_adjustment_that_moves_the_boot_second_keeps_a_queued_build() {
+    let mut harness = Harness::new(1);
+    let first = harness.spawn_hold("first");
+    let mut running = Harness::accepted(&first);
+    let next = harness.spawn_hold("next");
+    let id = rewrite_queued_owner(&mut harness, |birth| {
+        let (boot, start) = birth.split_once(':').unwrap();
+        format!("{}:{start}", boot.parse::<u64>().unwrap() - 1)
+    });
+    running.write_all(b"F").unwrap();
+    let mut next = Harness::accepted(&next);
+    next.write_all(b"F").unwrap();
+    let snapshot = harness.wait(|s| {
+        s.jobs
+            .iter()
+            .any(|job| job.request.id == id && job.terminal())
+    });
+    let job = snapshot.jobs.iter().find(|job| job.request.id == id);
+    assert_eq!(job.unwrap().state, "finished");
+}
+
+#[test]
+fn a_connected_guardian_taken_for_dead_fails_instead_of_waiting_forever() {
+    let mut harness = Harness::new(1);
+    let first = harness.spawn_hold("first");
+    let mut running = Harness::accepted(&first);
+    let next = harness.spawn_hold("next");
+    rewrite_queued_owner(&mut harness, |_| "another process".into());
+    let deadline = Instant::now() + START_DEADLINE;
+    let mut waiting = harness.children.pop().unwrap();
+    let status = loop {
+        if let Some(status) = waiting.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            harness.children.push(waiting);
+            panic!("the request still waits for a grant that cannot come");
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(status.code(), Some(125));
+    let mut error = String::new();
+    waiting
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert!(
+        error.contains("guardian disappeared while queued"),
+        "{error}"
+    );
+    assert!(next.accept().is_err());
+    running.write_all(b"F").unwrap();
+}
+
 fn lease_files(paths: &Paths) -> Vec<String> {
     match fs::read_dir(paths.root.join("leases")) {
         Ok(entries) => entries
