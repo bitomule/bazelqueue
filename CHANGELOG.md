@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.24](https://github.com/bitomule/bazelqueue/compare/v0.1.23...v0.1.24) - 2027-01-01
+
+### Added
+
+- start large builds in a memory slot ([#77](https://github.com/bitomule/bazelqueue/pull/77))
+
 ## [0.1.23](https://github.com/bitomule/bazelqueue/compare/v0.1.22...v0.1.23) - 2027-01-01
 
 ### Fixed
