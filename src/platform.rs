@@ -475,6 +475,8 @@ pub fn pressure() -> Option<u32> {
 pub struct ResourceSampler {
     system: System,
     cpu_ready: bool,
+    #[cfg(target_os = "macos")]
+    swap_written_pages: u64,
 }
 
 impl ResourceSampler {
@@ -523,12 +525,31 @@ impl ResourceSampler {
                         ) * page
                             / 1_048_576,
                     );
+                    sample.compressible_mib =
+                        sysctl_number(c"vm.compressor.pages_compressed_incore").map(|stored| {
+                            crate::resources::compressible_pages(crate::resources::VmPages {
+                                uncompressed: u64::from(stats.active_count)
+                                    + u64::from(stats.inactive_count)
+                                    + u64::from(stats.free_count),
+                                inactive: stats.inactive_count.into(),
+                                anonymous: stats.internal_page_count.into(),
+                                compressor: stats.compressor_page_count.into(),
+                                stored,
+                            }) * page
+                                / 1_048_576
+                        });
                     sample.swap_in_bytes = Some(stats.swapins.saturating_mul(page));
-                    sample.swap_out_bytes = Some(stats.swapouts.saturating_mul(page));
+                    self.swap_written_pages = crate::resources::swap_written_pages(
+                        stats.swapouts,
+                        sysctl_number(c"vm.compressor_swapper_reclaim_swapins").unwrap_or(0),
+                        self.swap_written_pages,
+                    );
+                    sample.swap_out_bytes = Some(self.swap_written_pages.saturating_mul(page));
                     sample.compressor_mib =
                         Some(u64::from(stats.compressor_page_count) * page / 1_048_576);
                 }
             }
+            sample.swap_disk_free_mib = free_disk_mib([Path::new("/System/Volumes/VM")]);
             let mut swap: libc::xsw_usage = unsafe { std::mem::zeroed() };
             let mut length = std::mem::size_of_val(&swap);
             // SAFETY: swap has exactly length bytes; sysctl only writes that buffer.
@@ -567,11 +588,31 @@ impl ResourceSampler {
     }
 }
 
+/// A kernel counter, whichever integer width this macOS publishes it with.
+#[cfg(target_os = "macos")]
+fn sysctl_number(name: &std::ffi::CStr) -> Option<u64> {
+    let mut bytes = [0_u8; 8];
+    let mut length = bytes.len();
+    // SAFETY: name is NUL terminated and sysctl writes at most length bytes of the buffer.
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &raw mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0 && matches!(length, 4 | 8)).then(|| u64::from_le_bytes(bytes))
+}
+
 /// The kernel fills the fields it knows, fewer than a newer header declares.
 #[cfg(target_os = "macos")]
 fn vm_counters_returned(count: libc::mach_msg_type_number_t) -> bool {
-    let needed = std::mem::offset_of!(libc::vm_statistics64, internal_page_count)
-        / std::mem::size_of::<libc::integer_t>();
+    let needed = std::mem::offset_of!(
+        libc::vm_statistics64,
+        total_uncompressed_pages_in_compressor
+    ) / std::mem::size_of::<libc::integer_t>();
     count as usize >= needed
 }
 
@@ -1255,6 +1296,17 @@ mod sensor_tests {
         assert!(sample.swap_out_bytes.is_some());
         assert!(sample.swap_used_mib.is_some());
         assert!(sample.compressor_mib.is_some());
+        assert!(sample.swap_disk_free_mib.is_some());
+        assert!(
+            sample
+                .compressible_mib
+                .is_none_or(|freed| freed < sample.total_mib / 2)
+        );
+        // Older macOS versions do not publish this counter: only free memory counts there.
+        assert_eq!(
+            sample.compressible_mib.is_some(),
+            sysctl_number(c"vm.compressor.pages_compressed_incore").is_some()
+        );
         assert!(
             sample
                 .available_mib

@@ -72,6 +72,10 @@ pub struct Sample {
     pub pressure: Option<u32>,
     pub total_mib: u64,
     pub available_mib: Option<u64>,
+    /// What compressing idle pages would still free before macOS's warning level.
+    pub compressible_mib: Option<u64>,
+    /// Free space on the volume macOS swaps to, whatever disk the builds write to.
+    pub swap_disk_free_mib: Option<u64>,
     pub swap_in_bytes: Option<u64>,
     pub swap_out_bytes: Option<u64>,
     pub swap_used_mib: Option<u64>,
@@ -106,6 +110,53 @@ impl Sample {
             _ => MemoryPressure::Critical,
         })
     }
+
+    /// A wrong guess here ends in swap, so it counts only while the swap volume keeps the
+    /// disk margin: builds writing to another disk would hide that one filling up.
+    pub fn usable_compressible_mib(&self, config: &Config) -> u64 {
+        let swap_has_room = self
+            .swap_disk_free_mib
+            .is_some_and(|free| free >= config.disk_safety_mib);
+        self.compressible_mib
+            .filter(|_| config.count_compressible_memory && swap_has_room)
+            .unwrap_or(0)
+    }
+}
+
+/// Pages written to swap because memory was short. To delete a swap file macOS reads its
+/// pages and writes them to another one, which also counts as swap-out. Both counters are
+/// read apart, so a move caught halfway must not make the total fall.
+pub fn swap_written_pages(swapped_out: u64, moved_between_files: u64, last: u64) -> u64 {
+    swapped_out.saturating_sub(moved_between_files).max(last)
+}
+
+/// Pages of macOS's virtual memory counters.
+#[derive(Clone, Copy, Debug)]
+pub struct VmPages {
+    /// Active, inactive and free pages, speculative included: neither wired nor compressed.
+    pub uncompressed: u64,
+    pub inactive: u64,
+    pub anonymous: u64,
+    /// Pages the compressor occupies.
+    pub compressor: u64,
+    /// Original pages held in them, without those already swapped out.
+    pub stored: u64,
+}
+
+/// Pages that compressing would free before macOS warns. XNU warns when uncompressed
+/// memory falls under half of all it can move (uncompressed plus compressor) and swaps
+/// under 40 %, so the compressor may grow up to half. Every page it grows holds as many
+/// original ones as its pages do now, at most two: a nearly empty compressor proves
+/// nothing. Only idle anonymous pages are compressed.
+pub fn compressible_pages(vm: VmPages) -> u64 {
+    if vm.compressor == 0 || vm.stored <= vm.compressor {
+        return 0;
+    }
+    let stored = vm.stored.min(vm.compressor.saturating_mul(2));
+    let growth = ((vm.uncompressed.saturating_add(vm.compressor)) / 2)
+        .saturating_sub(vm.compressor)
+        .min(vm.inactive.min(vm.anonymous).saturating_mul(vm.compressor) / stored);
+    growth.saturating_mul(stored - vm.compressor) / vm.compressor
 }
 
 /// What limits new admission. Decisions read this; `Signals::reason` is only its display text.
@@ -259,6 +310,7 @@ impl Monitor {
             .is_some_and(|at| sample.at_ms.saturating_sub(at) <= SENSOR_REUSE_MS)
         {
             sample.available_mib = self.signals.sample.available_mib;
+            sample.compressible_mib = self.signals.sample.compressible_mib;
             sample.total_mib = self.signals.sample.total_mib;
         }
         // Losing the pressure sensor cannot erase the last critical observation.
@@ -314,6 +366,7 @@ impl Monitor {
         sample
             .available_mib
             .unwrap_or(0)
+            .saturating_add(sample.usable_compressible_mib(config))
             .saturating_sub(config.memory_safety_mib.max(sample.total_mib / 20))
     }
 }
@@ -485,6 +538,117 @@ mod tests {
         assert_eq!(monitor.mode(), Pressure::Constrained);
         monitor.update(sample(4000, 1, 0), &config);
         assert_eq!(monitor.mode(), Pressure::Normal);
+    }
+    #[test]
+    fn emptying_a_swap_file_is_not_writing_to_swap() {
+        // First and last were read while the queue held for "swapping" and swap shrank;
+        // the one between catches a move halfway.
+        let config = Config::default();
+        let mut monitor = Monitor::default();
+        let mut written = 0;
+        for (second, swapped_out, moved) in [
+            (0, 2_459_029, 353_197),
+            (30, 2_470_000, 364_500),
+            (60, 2_477_776, 371_944),
+        ] {
+            written = swap_written_pages(swapped_out, moved, written);
+            let reading = Sample {
+                swap_out_bytes: Some(written * 16_384),
+                ..sample(second * 1000, 1, 0)
+            };
+            monitor.update(reading, &config);
+        }
+        assert_eq!(written, 2_105_832);
+        assert_eq!(monitor.signals.swap_out_mib_per_min, Some(0.0));
+        assert_eq!(monitor.mode(), Pressure::Normal);
+        assert_eq!(swap_written_pages(2_480_000, 371_944, written), 2_108_056);
+    }
+    /// Read on an 18 GiB Mac with normal pressure while builds waited for free memory.
+    const MEASURED: VmPages = VmPages {
+        uncompressed: 659_982,
+        inactive: 305_720,
+        anonymous: 375_916,
+        compressor: 274_849,
+        stored: 500_413,
+    };
+    #[test]
+    fn memory_compressing_would_free_ends_at_the_warning_level() {
+        let freed = compressible_pages(MEASURED);
+        assert_eq!(freed * 16 / 1024, 2153);
+        let at_warning = VmPages {
+            uncompressed: 400_000,
+            compressor: 400_000,
+            stored: 800_000,
+            ..MEASURED
+        };
+        assert_eq!(compressible_pages(at_warning), 0);
+    }
+    #[test]
+    fn only_idle_anonymous_pages_and_a_compressor_that_saves_memory_count() {
+        let idle = |inactive, anonymous| VmPages {
+            inactive,
+            anonymous,
+            ..MEASURED
+        };
+        assert_eq!(compressible_pages(idle(0, 375_916)), 0);
+        assert_eq!(compressible_pages(idle(305_720, 0)), 0);
+        assert!(compressible_pages(idle(10_000, 375_916)) < 10_000);
+        let holding = |compressor, stored| VmPages {
+            compressor,
+            stored,
+            ..MEASURED
+        };
+        assert_eq!(compressible_pages(holding(0, 0)), 0);
+        assert_eq!(compressible_pages(holding(1000, 900)), 0);
+        assert_eq!(
+            compressible_pages(holding(1000, 9000)),
+            compressible_pages(holding(1000, 2000))
+        );
+    }
+    #[test]
+    fn compressible_memory_counts_only_when_allowed_and_swap_has_disk() {
+        let config = Config::default();
+        let measured = |compressible_mib, swap_disk_free_mib| Sample {
+            compressible_mib,
+            swap_disk_free_mib,
+            ..sample(1000, 1, 0)
+        };
+        let headroom = |sample, config: &Config| {
+            let mut monitor = Monitor::default();
+            monitor.update(sample, config);
+            monitor.headroom(config)
+        };
+        let margin = Some(config.disk_safety_mib);
+        assert_eq!(headroom(measured(Some(2153), margin), &config), 7129);
+        assert_eq!(headroom(measured(None, margin), &config), 4976);
+        assert_eq!(headroom(measured(Some(2153), None), &config), 4976);
+        let short = Some(config.disk_safety_mib - 1);
+        assert_eq!(headroom(measured(Some(2153), short), &config), 4976);
+        let off = Config {
+            count_compressible_memory: false,
+            ..Config::default()
+        };
+        assert_eq!(headroom(measured(Some(2153), margin), &off), 4976);
+    }
+    #[test]
+    fn a_reused_memory_reading_keeps_both_of_its_figures() {
+        let config = Config::default();
+        let mut monitor = Monitor::default();
+        let complete = Sample {
+            compressible_mib: Some(2153),
+            swap_disk_free_mib: Some(PLENTY),
+            ..sample(1000, 1, 0)
+        };
+        monitor.update(complete.clone(), &config);
+        let before = monitor.headroom(&config);
+        let blind = Sample {
+            at_ms: 2000,
+            available_mib: None,
+            compressible_mib: None,
+            ..complete
+        };
+        monitor.update(blind, &config);
+        assert_eq!(monitor.headroom(&config), before);
     }
     #[test]
     fn the_measured_swap_growth_reduces_admission_until_it_stops() {

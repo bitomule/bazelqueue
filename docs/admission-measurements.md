@@ -320,3 +320,72 @@ The `mod` calls took 7 to 28 s and every one stayed below 500 MiB, under the
 highest `query`, so the query types are admitted like `query`. The other query
 types share the dependency resolution measured here and were not measured one by
 one. `mod tidy` writes MODULE.bazel and was left as it was.
+
+## Memory macOS can compress, 1 January 2027
+
+Host: M3 Pro, 18 GiB RAM, v0.1.22, 9 CPU / 11264 MiB. Over 24 hours, runs queued for
+77 hours, 51 % of them waiting for free memory. In the same hours the queue reserved
+20 to 50 % of its memory and macOS reported normal pressure.
+
+Free memory (free + file cache + purgeable) is exact for what costs nothing, and was
+chosen in [November](#disk-filled-with-swap-6-november-2026) because counting every
+active page filled the disk. It also gives no value to memory macOS frees by
+compressing, which is how it runs all day. XNU says where that ends
+([memorystatus_notify.md](https://github.com/apple-oss-distributions/xnu/blob/main/doc/vm/memorystatus_notify.md),
+[vm_compressor_xnu.h](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_compressor_xnu.h)).
+With N the uncompressed pages (active, inactive, free, speculative) and C the pages the
+compressor occupies, on a Mac with more than 3 GB:
+
+| macOS | Starts when | The compressor holds |
+|---|---|---|
+| Warning pressure | N < 0.50 (N + C) | more than 50 % |
+| Writing to swap | N < 0.40 (N + C) | more than 60 % |
+| Critical pressure | N < 0.34 (N + C) | more than 66 % |
+
+N + C barely moves: it is the memory that is not wired. So the compressor can grow to
+half of it before the warning. Each page it grows holds as many original pages as its
+pages hold now (1.83 measured, never counted above 2), which frees the difference. Only
+idle anonymous pages are compressed, so they bound it. Near the warning level the
+figure reaches zero by itself.
+
+736 readings in 25 minutes with builds running: pressure normal in 633, warning in 102 and
+critical in one. Free memory is after the 1024 MiB margin and before the growth promised to
+running builds:
+
+| Figure | 5 % | 50 % | 95 % |
+|---|---|---|---|
+| Free memory | 1565 MiB | 2948 MiB | 4842 MiB |
+| Added by compressing | 0 MiB | 1556 MiB | 2511 MiB |
+| Share held by the compressor | 20 % | 36 % | 50 % |
+
+| A build that needs | Fits free memory | Fits with compression |
+|---|---|---|
+| 2048 MiB | 83 % | 93 % |
+| 3000 MiB | 48 % | 79 % |
+| 4000 MiB | 16 % | 64 % |
+
+macOS swapped for lack of memory once: 1596 MiB in 7 seconds, when the compressor went from 50
+to 68 %, with critical pressure. The added figure was already zero before it, as XNU's
+thresholds say.
+
+These are replayed readings: they do not include the memory the extra builds would then
+use. The swap, critical pressure and disk limits still apply after a start.
+
+The other 38 % of the wait was reduced admission, held by "macOS is swapping" with normal
+pressure and the compressor at 23 to 39 %, well below the level where macOS swaps. Each burst of
+swap-out came with as much swap-in, while swap use fell from 4459 to 3348 MiB. macOS
+was emptying swap files: to delete one it reads its pages and writes them to another
+([vm_swap_reclaim](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_compressor_backing_store.c)),
+and counts both.
+
+| Counter, in pages | 19:45 | 19:54 | Change |
+|---|---|---|---|
+| Swapped out | 2,459,029 | 2,477,776 | 18,747 |
+| Moved between swap files (`reclaim_swapins`) | 353,197 | 371,944 | 18,747 |
+
+None of that swap-out came from a shortage, and it is no longer counted. The limit and its threshold
+stay as they were.
+
+Reservations were checked too. For 154 builds with two or more measured peaks, 1.25 times
+the median of the earlier ones was 1.25 times the next peak at the median, and fell short
+in about a quarter of them. Lowering it would trade waits for swap, so it stays.
