@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- the search for shells running the script that bazelqueue replaced: such a shell, or a process list that could not be read, no longer holds the queue. The `legacy_draining` wait kind, the `legacy` field of `status --json` and the `track-legacy` request go with it
+- the `legacy` and `pressure_recovery_samples` settings
+
+### Changed
+
+- unknown settings in `config.toml` are ignored and named by `doctor`, `config show` and `setup` instead of stopping every command
+
 ## [0.1.24](https://github.com/bitomule/bazelqueue/compare/v0.1.23...v0.1.24) - 2027-01-01
 
 ### Added

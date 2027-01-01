@@ -109,7 +109,6 @@ pub fn fit_queued(budget: &mut Budget, config: &Config, pressure: Pressure) -> b
 
 pub struct Capacity {
     pub pressure: Pressure,
-    pub legacy_active: bool,
     pub drained: bool,
     pub run_memory_mib: u64,
     /// Fresh headroom after subtracting growth still promised to active work.
@@ -598,7 +597,7 @@ pub fn grants(jobs: &[Job], config: &Config, capacity: &Capacity) -> Grants {
             _ => {}
         }
     }
-    if capacity.pressure == Pressure::Held || capacity.legacy_active {
+    if capacity.pressure == Pressure::Held {
         return Grants {
             chosen,
             ..Grants::default()
@@ -771,10 +770,7 @@ pub fn grants(jobs: &[Job], config: &Config, capacity: &Capacity) -> Grants {
 /// A check runs only where Bazel has built before: a first invocation in a
 /// workspace never passed one in the measured history.
 pub fn fast_lane(jobs: &[Job], config: &Config, capacity: &Capacity) -> Vec<u64> {
-    if capacity.drained
-        || capacity.legacy_active
-        || !matches!(capacity.pressure, Pressure::Normal | Pressure::Overloaded)
-    {
+    if capacity.drained || !matches!(capacity.pressure, Pressure::Normal | Pressure::Overloaded) {
         return Vec::new();
     }
     let mut slots = jobs.iter().filter(|job| job.holds_fast_capacity()).count();
@@ -834,11 +830,6 @@ pub fn waiting(
         (WaitKind::Draining, "queue is draining".into())
     } else if job.request.admission() == Admission::Maintenance {
         (WaitKind::Maintenance, "workspace is busy".into())
-    } else if capacity.legacy_active {
-        (
-            WaitKind::LegacyDraining,
-            "legacy Bazel invocations are draining".into(),
-        )
     } else if capacity.pressure == Pressure::Held {
         (
             if disk {
@@ -960,7 +951,6 @@ mod tests {
     fn capacity() -> Capacity {
         Capacity {
             pressure: Pressure::Normal,
-            legacy_active: false,
             drained: false,
             run_memory_mib: 0,
             new_memory_mib: u64::MAX,
@@ -2355,10 +2345,6 @@ mod tests {
             },
             Capacity {
                 drained: true,
-                ..capacity()
-            },
-            Capacity {
-                legacy_active: true,
                 ..capacity()
             },
         ] {

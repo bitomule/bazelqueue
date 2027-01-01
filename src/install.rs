@@ -662,16 +662,10 @@ pub async fn setup(
                     .push(crate::config::Hook { program, arguments });
             }
         }
-        config
-            .legacy
-            .extend(platform::legacy_invocations(&bin_dir.join("bazelisk"))?);
-        config
-            .legacy
-            .extend(platform::legacy_invocations(&bin_dir.join("bazel"))?);
-        config.legacy.sort_by_key(|identity| identity.pid);
-        config.legacy.dedup();
     }
-    println!("Legacy invocations to drain: {}", config.legacy.len());
+    if let Some(unknown) = config.unknown_settings() {
+        println!("{unknown}");
+    }
     if preview {
         for link in &manifest.links {
             match &link.backup {
@@ -720,14 +714,6 @@ pub async fn setup(
         {
             changes.push(change(backup.clone(), image(backup)?)?);
         }
-    }
-    if migrate {
-        coordinator::control(
-            paths,
-            "track-legacy",
-            Some(serde_json::to_string(&targets)?),
-        )
-        .await?;
     }
     transact(
         paths,
@@ -823,6 +809,9 @@ pub async fn doctor(paths: &Paths) -> Result<()> {
     println!("State: {}", paths.root.display());
     println!("Pressure sensor: {:?}", platform::pressure());
     println!("Configured concurrency: {}", config.max_builds);
+    if let Some(unknown) = config.unknown_settings() {
+        println!("{unknown}");
+    }
     if let Event::Snapshot { snapshot } = coordinator::control(paths, "status", None).await? {
         println!(
             "Coordinator: {} (bazelqueue {})",

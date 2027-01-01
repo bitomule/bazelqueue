@@ -198,6 +198,9 @@ async fn entry() -> Result<()> {
         } => {
             let config = Config::load(&paths)?;
             print!("{}", toml::to_string_pretty(&config)?);
+            if let Some(unknown) = config.unknown_settings() {
+                println!("# {unknown}");
+            }
             if config.action_memory_mib.is_none() {
                 println!(
                     "# action_memory_mib = {} follows memory_capacity_mib (two thirds) while unset",
@@ -338,9 +341,6 @@ fn show(event: Event, json: bool) -> Result<()> {
             "Closed {} orphaned build processes since the coordinator started",
             snapshot.reaped
         );
-        for owner in snapshot.legacy {
-            println!("legacy {} draining", owner.pid);
-        }
         for job in snapshot.jobs.iter().filter(|job| !job.terminal()) {
             let reservation = if job.holds_fast_capacity() {
                 format!(

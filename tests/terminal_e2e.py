@@ -27,7 +27,7 @@ class TerminalContract(unittest.TestCase):
         (self.state / "pressure").write_text("1")
         (self.state / "config.toml").write_text(
             f'backend = "{BACKEND}"\ncpu_capacity = 8\nmemory_capacity_mib = 4096\n'
-            'action_memory_mib = 2048\npressure_recovery_samples = 1\n')
+            'action_memory_mib = 2048\n')
         self.env = dict(os.environ, HOME=str(self.root), BAZELQUEUE_HOME=str(self.state), BAZELQUEUE_SOCKET=str(pathlib.Path(self.sockets.name) / "control.sock"), PS1=PROMPT.decode(), TERM="dumb")
         self.pid, self.master = pty.fork()
         if self.pid == 0:

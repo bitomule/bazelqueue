@@ -32,7 +32,7 @@ for index, level in enumerate([1, 2, 2, 1]):
     work.mkdir()
     (work / "s").mkdir()
     (work / "s/pressure").write_text(str(level))
-    (work / "s/config.toml").write_text(f'backend = {json.dumps(str(bazel))}\ncpu_capacity = 8\nmemory_capacity_mib = 9216\nmax_builds = 1\njobs = 64\naction_memory_mib = 6144\npressure_recovery_samples = 1\n')
+    (work / "s/config.toml").write_text(f'backend = {json.dumps(str(bazel))}\ncpu_capacity = 8\nmemory_capacity_mib = 9216\nmax_builds = 1\njobs = 64\naction_memory_mib = 6144\n')
     (work / "MODULE.bazel").write_text('module(name="pressure_calibration")\n')
     (work / ".bazelversion").write_text("8.4.2\n")
     source = "\n".join(f"__attribute__((noinline)) unsigned f{i}(unsigned x) {{ for(int j=0;j<20;++j) x=(x*1664525u+1013904223u)^((x>>3)+{i}u); return x; }}" for i in range(1800))

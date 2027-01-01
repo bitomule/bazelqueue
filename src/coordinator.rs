@@ -557,7 +557,7 @@ struct Daemon {
     version: String,
     executable: Option<PathBuf>,
     #[cfg(feature = "test-fixtures")]
-    legacy: bool,
+    unversioned: bool,
     #[cfg(feature = "test-fixtures")]
     released: bool,
 }
@@ -572,16 +572,16 @@ impl Daemon {
                 .and_then(|path| path.canonicalize())
                 .ok(),
             #[cfg(feature = "test-fixtures")]
-            legacy: false,
+            unversioned: false,
             #[cfg(feature = "test-fixtures")]
             released: false,
         };
         #[cfg(feature = "test-fixtures")]
         match std::env::var("BAZELQUEUE_FIXTURE_COORDINATOR").as_deref() {
-            Ok("legacy") => {
+            Ok("unversioned") => {
                 daemon.version.clear();
                 daemon.executable = None;
-                daemon.legacy = true;
+                daemon.unversioned = true;
             }
             Ok(version) => {
                 daemon.version = version.into();
@@ -593,7 +593,7 @@ impl Daemon {
     }
     fn retires(&self) -> bool {
         #[cfg(feature = "test-fixtures")]
-        if self.legacy {
+        if self.unversioned {
             return false;
         }
         true
@@ -607,7 +607,7 @@ impl Daemon {
     }
     fn reload(&self, paths: &Paths) -> Result<Config> {
         #[cfg(feature = "test-fixtures")]
-        if self.legacy
+        if self.unversioned
             && fs::read_to_string(&paths.config)
                 .is_ok_and(|text| text.contains("constrained_divisor"))
         {
@@ -1201,9 +1201,6 @@ pub async fn run(paths: Paths) -> Result<()> {
                 .collect();
             let mut capacity = Capacity {
                 pressure: mode,
-                legacy_active: jobs.iter().any(|job| job.state == "queued")
-                    && legacy_owners(&paths, &store, &config)
-                        .map_or(true, |owners| !owners.is_empty()),
                 drained: store.drained()?,
                 run_memory_mib: platform::process_memory(&run_owners),
                 new_memory_mib: monitor
@@ -1477,7 +1474,6 @@ fn handle(
                         utilization: usage.visible_hours(
                             SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
                         ),
-                        legacy: legacy_owners(paths, store, config).unwrap_or_default(),
                         reaped,
                         jobs: {
                             let jobs = store.jobs()?;
@@ -1502,14 +1498,6 @@ fn handle(
             ),
             "drain" => {
                 store.set_drained(true)?;
-                notify(reply, Event::Ack);
-            }
-            "track-legacy" => {
-                let paths = serde_json::from_str(
-                    id.as_deref()
-                        .ok_or_else(|| anyhow::anyhow!("legacy paths required"))?,
-                )?;
-                store.track_legacy_shims(paths)?;
                 notify(reply, Event::Ack);
             }
             "resume" => {
@@ -1579,9 +1567,7 @@ fn handle(
                     job.server = server;
                     let admitting =
                         matches!(monitor.mode(), Pressure::Normal | Pressure::Overloaded)
-                            && !store.drained()?
-                            && legacy_owners(paths, store, config)
-                                .is_ok_and(|owners| owners.is_empty());
+                            && !store.drained()?;
                     match (&job.fast, up_to_date) {
                         (FastLane::Checking { .. }, Some(true)) if admitting => {
                             job.fast = FastLane::Admitted;
@@ -1661,25 +1647,6 @@ fn record_passes(store: &Store, jobs: &mut [Job], overtaken: &[u64]) -> Result<(
         store.save(job)?;
     }
     Ok(())
-}
-
-#[cfg_attr(not(any(test, feature = "test-fixtures")), allow(unused_variables))]
-fn legacy_owners(paths: &Paths, store: &Store, config: &Config) -> Result<Vec<platform::Identity>> {
-    #[cfg(any(test, feature = "test-fixtures"))]
-    if paths.root.join("legacy-unreadable").exists() {
-        bail!("legacy invocation arguments unavailable");
-    }
-    let mut owners = platform::legacy_invocations_for(&store.legacy_shims()?)?;
-    owners.extend(
-        config
-            .legacy
-            .iter()
-            .filter(|owner| platform::alive(owner))
-            .cloned(),
-    );
-    owners.sort_by_key(|owner| owner.pid);
-    owners.dedup();
-    Ok(owners)
 }
 
 #[cfg(test)]
@@ -2263,23 +2230,6 @@ mod tests {
         let job = fixture.stored("drained");
         assert_eq!(job.state, "queued");
         assert_eq!(job.fast, FastLane::Declined);
-    }
-
-    #[test]
-    fn a_failed_legacy_discovery_queues_a_prepared_check_instead_of_failing_it() {
-        let fixture = Fixture::new();
-        let config = fast_config();
-        let original = checking(&fixture, &config, "unreadable");
-        fs::write(fixture.paths.root.join("legacy-unreadable"), b"").unwrap();
-        let events = deliver(&fixture, &config, "unreadable", prepared(Some(true)));
-        assert!(matches!(events.as_slice(), [Event::Ack]), "{events:?}");
-        let job = fixture.stored("unreadable");
-        assert_eq!(job.state, "queued");
-        assert_eq!(job.sequence, original.sequence);
-        assert_eq!(job.fast, FastLane::Declined);
-        assert!(job.request.prepared);
-        assert_eq!(job.request.lane, "output-base");
-        assert!(!job.holds_fast_capacity() && !job.holds_build_capacity());
     }
 
     #[test]

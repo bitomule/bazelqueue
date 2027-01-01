@@ -5,10 +5,7 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Store {
     connection: Connection,
@@ -143,31 +140,6 @@ impl Store {
     }
     pub fn trim(&self) -> Result<()> {
         self.connection.execute("DELETE FROM jobs WHERE sequence NOT IN (SELECT sequence FROM jobs ORDER BY sequence DESC LIMIT 500) AND json_extract(data,'$.state') IN ('finished','cancelled')",[])?;
-        Ok(())
-    }
-    pub fn legacy_shims(&self) -> Result<Vec<PathBuf>> {
-        let json: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT value FROM settings WHERE key='legacy_shims'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(json
-            .map(|value| serde_json::from_str(&value))
-            .transpose()?
-            .unwrap_or_default())
-    }
-    pub fn track_legacy_shims(&self, paths: Vec<PathBuf>) -> Result<()> {
-        if paths.iter().any(|path| !path.is_absolute()) {
-            bail!("legacy shim paths must be absolute");
-        }
-        let mut combined = self.legacy_shims()?;
-        combined.extend(paths);
-        combined.sort();
-        combined.dedup();
-        self.connection.execute("INSERT INTO settings(key,value) VALUES('legacy_shims',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![serde_json::to_string(&combined)?])?;
         Ok(())
     }
 }
