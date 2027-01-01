@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.23](https://github.com/bitomule/bazelqueue/compare/v0.1.22...v0.1.23) - 2027-01-01
+
+### Fixed
+
+- judge free memory and swap the way macOS does ([#75](https://github.com/bitomule/bazelqueue/pull/75))
+
 ## [0.1.22](https://github.com/bitomule/bazelqueue/compare/v0.1.21...v0.1.22) - 2026-12-30
 
 ### Fixed
