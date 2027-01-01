@@ -1267,6 +1267,7 @@ pub async fn run(paths: Paths) -> Result<()> {
             scheduler::raise_to_measured(&mut profiled, &config, &capacity, |lane| {
                 lane_memory.needed_mib(lane)
             });
+            scheduler::size_large(&mut profiled, &config, &capacity);
             for updated in profiled.iter().filter(|job| job.state == "queued") {
                 if let Some(job) = jobs.iter_mut().find(|job| job.sequence == updated.sequence)
                     && job.request.budget != updated.request.budget

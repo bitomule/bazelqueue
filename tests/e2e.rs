@@ -1031,6 +1031,71 @@ fn a_build_waits_until_free_and_compressible_memory_hold_a_bazel_server() {
 }
 
 #[test]
+fn a_build_whose_usual_peak_is_not_free_starts_in_a_memory_slot() {
+    let mut harness = Harness::new(2);
+    let sensor = harness.paths.root.join("resources.json");
+    let write = |available: u64| {
+        let sample = serde_json::json!({"pressure":1,"total_mib":18432,"available_mib":available,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":0,"disk_free_mib":1048576});
+        platform::atomic_write(&sensor, &serde_json::to_vec(&sample).unwrap()).unwrap()
+    };
+    write(32768);
+    let busy = emulated_workspace(&harness, "busy");
+    emulated_workspace(&harness, "next");
+    let holder = UnixListener::bind(harness.sockets.path().join("busy.sock")).unwrap();
+    fs::write(
+        busy.join("hold"),
+        holder
+            .local_addr()
+            .unwrap()
+            .as_pathname()
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+    .unwrap();
+    let child = emulated_bazel(&harness, "busy", &["build", "//:x"])
+        .spawn()
+        .unwrap();
+    harness.children.push(child);
+    let mut running = Harness::accepted(&holder);
+    let reserved = harness
+        .wait(|s| s.jobs.iter().any(|job| job.state == "running"))
+        .jobs
+        .iter()
+        .find(|job| job.state == "running")
+        .unwrap()
+        .request
+        .budget
+        .memory_mib;
+    let mut config = Config::load(&harness.paths).unwrap();
+    config.cpu_capacity = 16;
+    config.memory_capacity_mib = 16384;
+    config.save(&harness.paths).unwrap();
+    let key = estimate_key(&harness, "next");
+    bazelqueue::estimate::record(&harness.paths.root, &key, 1.0, Some(9000)).unwrap();
+    // Margin of 1024 MiB, then 4500 MiB beyond what the running build was promised.
+    write(reserved + 1024 + 4500);
+    let child = emulated_bazel(&harness, "next", &["build", "//:x"])
+        .spawn()
+        .unwrap();
+    harness.children.push(child);
+    let finished = harness.wait(|s| {
+        s.jobs
+            .iter()
+            .any(|job| job.state == "finished" && job.code == Some(0))
+    });
+    let next = finished
+        .jobs
+        .iter()
+        .find(|job| job.state == "finished" && job.code == Some(0))
+        .unwrap();
+    let budget = &next.request.budget;
+    assert_eq!(budget.estimate.unwrap().memory_mib, 11_250);
+    assert_eq!(budget.memory_mib, 4096);
+    running.write_all(b"F").unwrap();
+}
+
+#[test]
 fn a_finished_build_leaves_its_measured_memory_for_its_output_base() {
     let mut harness = Harness::new(1);
     fs::write(

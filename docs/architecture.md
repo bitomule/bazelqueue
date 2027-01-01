@@ -249,7 +249,10 @@ pins it with a 512 MiB file mapping in the server and 128 MiB written by a
 grandchild. LaneMemory keeps the peak of the latest three builds per output base in the
 settings table (`footprint_peaks_mib`), and fast-lane runs do not count. A queued
 build without its own measured memory estimate is raised to that peak plus a quarter, at least the fast-lane budget within its
-max_builds share, capped by what admission could grant. A start takes from
+max_builds share, and at most a memory slot: the peak may belong to a far larger build of
+the same output base. `scheduler::size_large` gives a build whose own measured need exceeds
+the slot that whole need while it is free and the slot otherwise, and `Rules::large_beside`
+keeps a second one waiting, as `large_build`, without counting it as passed over. A start takes from
 headroom only what its live server has not already taken. A build that does not
 fit real headroom waits. Only with no metered job holding
 capacity and admission not held may the first queued build exceed headroom: free
