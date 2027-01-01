@@ -348,20 +348,25 @@ pages hold now (1.83 measured, never counted above 2), which frees the differenc
 idle anonymous pages are compressed, so they bound it. Near the warning level the
 figure reaches zero by itself.
 
-97 readings in 196 s with builds running, pressure always normal, compressor between 20
-and 41 %. Free memory is after the 1024 MiB margin and before the growth promised to
+736 readings in 25 minutes with builds running: pressure normal in 633, warning in 102 and
+critical in one. Free memory is after the 1024 MiB margin and before the growth promised to
 running builds:
 
 | Figure | 5 % | 50 % | 95 % |
 |---|---|---|---|
-| Free memory | 2234 MiB | 3210 MiB | 4848 MiB |
-| Added by compressing | 1005 MiB | 1926 MiB | 2542 MiB |
+| Free memory | 1565 MiB | 2948 MiB | 4842 MiB |
+| Added by compressing | 0 MiB | 1556 MiB | 2511 MiB |
+| Share held by the compressor | 20 % | 36 % | 50 % |
 
 | A build that needs | Fits free memory | Fits with compression |
 |---|---|---|
-| 2048 MiB | 99 % | 100 % |
-| 3000 MiB | 62 % | 99 % |
-| 4000 MiB | 20 % | 86 % |
+| 2048 MiB | 83 % | 93 % |
+| 3000 MiB | 48 % | 79 % |
+| 4000 MiB | 16 % | 64 % |
+
+macOS swapped for lack of memory once: 1596 MiB in 7 seconds, when the compressor went from 50
+to 68 %, with critical pressure. The added figure was already zero before it, as XNU's
+thresholds say.
 
 These are replayed readings: they do not include the memory the extra builds would then
 use. The swap, critical pressure and disk limits still apply after a start.
