@@ -1300,7 +1300,12 @@ mod sensor_tests {
         assert!(
             sample
                 .compressible_mib
-                .is_some_and(|freed| freed < sample.total_mib / 2)
+                .is_none_or(|freed| freed < sample.total_mib / 2)
+        );
+        // Older macOS versions do not publish this counter: only free memory counts there.
+        assert_eq!(
+            sample.compressible_mib.is_some(),
+            sysctl_number(c"vm.compressor.pages_compressed_incore").is_some()
         );
         assert!(
             sample
