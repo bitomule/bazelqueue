@@ -475,6 +475,8 @@ pub fn pressure() -> Option<u32> {
 pub struct ResourceSampler {
     system: System,
     cpu_ready: bool,
+    #[cfg(target_os = "macos")]
+    swap_written_pages: u64,
 }
 
 impl ResourceSampler {
@@ -537,7 +539,12 @@ impl ResourceSampler {
                                 / 1_048_576
                         });
                     sample.swap_in_bytes = Some(stats.swapins.saturating_mul(page));
-                    sample.swap_out_bytes = Some(stats.swapouts.saturating_mul(page));
+                    self.swap_written_pages = crate::resources::swap_written_pages(
+                        stats.swapouts,
+                        sysctl_number(c"vm.compressor_swapper_reclaim_swapins").unwrap_or(0),
+                        self.swap_written_pages,
+                    );
+                    sample.swap_out_bytes = Some(self.swap_written_pages.saturating_mul(page));
                     sample.compressor_mib =
                         Some(u64::from(stats.compressor_page_count) * page / 1_048_576);
                 }

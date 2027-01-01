@@ -123,6 +123,13 @@ impl Sample {
     }
 }
 
+/// Pages written to swap because memory was short. To delete a swap file macOS reads its
+/// pages and writes them to another one, which also counts as swap-out. Both counters are
+/// read apart, so a move caught halfway must not make the total fall.
+pub fn swap_written_pages(swapped_out: u64, moved_between_files: u64, last: u64) -> u64 {
+    swapped_out.saturating_sub(moved_between_files).max(last)
+}
+
 /// Pages of macOS's virtual memory counters.
 #[derive(Clone, Copy, Debug)]
 pub struct VmPages {
@@ -531,6 +538,30 @@ mod tests {
         assert_eq!(monitor.mode(), Pressure::Constrained);
         monitor.update(sample(4000, 1, 0), &config);
         assert_eq!(monitor.mode(), Pressure::Normal);
+    }
+    #[test]
+    fn emptying_a_swap_file_is_not_writing_to_swap() {
+        // First and last were read while the queue held for "swapping" and swap shrank;
+        // the one between catches a move halfway.
+        let config = Config::default();
+        let mut monitor = Monitor::default();
+        let mut written = 0;
+        for (second, swapped_out, moved) in [
+            (0, 2_459_029, 353_197),
+            (30, 2_470_000, 364_500),
+            (60, 2_477_776, 371_944),
+        ] {
+            written = swap_written_pages(swapped_out, moved, written);
+            let reading = Sample {
+                swap_out_bytes: Some(written * 16_384),
+                ..sample(second * 1000, 1, 0)
+            };
+            monitor.update(reading, &config);
+        }
+        assert_eq!(written, 2_105_832);
+        assert_eq!(monitor.signals.swap_out_mib_per_min, Some(0.0));
+        assert_eq!(monitor.mode(), Pressure::Normal);
+        assert_eq!(swap_written_pages(2_480_000, 371_944, written), 2_108_056);
     }
     /// Read on an 18 GiB Mac with normal pressure while builds waited for free memory.
     const MEASURED: VmPages = VmPages {

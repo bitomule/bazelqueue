@@ -377,7 +377,7 @@ promised to active reservations.
 | Critical pressure | One smaller build, only with nothing else of the queue running |
 | High CPU load | Half the capacity: one large build or two small ones, each with at least `worker_instances` CPUs |
 | Warning pressure | No effect beyond the free memory a build needs |
-| Old swap that no longer grows, swap-in alone | No effect |
+| Old swap that no longer grows, swap-in alone, macOS moving swap between its files | No effect |
 
 Up-to-date checks run only without any of these limits. Most of these signals come
 from outside the queue, so waiting for them can last hours: only a full disk or a

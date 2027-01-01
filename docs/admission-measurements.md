@@ -364,9 +364,22 @@ running builds:
 | 4000 MiB | 20 % | 86 % |
 
 These are replayed readings: they do not include the memory the extra builds would then
-use. The swap, critical pressure and disk limits still apply after a start. macOS swapped
-128 MiB out in those 196 s below its 60 % threshold, so that threshold is not the
-only thing that makes it write.
+use. The swap, critical pressure and disk limits still apply after a start.
+
+The other 38 % of the wait was reduced admission, held by "macOS is swapping" with normal
+pressure and the compressor at 23 to 39 %, well below the level where macOS swaps. Each burst of
+swap-out came with as much swap-in, while swap use fell from 4459 to 3348 MiB. macOS
+was emptying swap files: to delete one it reads its pages and writes them to another
+([vm_swap_reclaim](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_compressor_backing_store.c)),
+and counts both.
+
+| Counter, in pages | 19:45 | 19:54 | Change |
+|---|---|---|---|
+| Swapped out | 2,459,029 | 2,477,776 | 18,747 |
+| Moved between swap files (`reclaim_swapins`) | 353,197 | 371,944 | 18,747 |
+
+None of that swap-out came from a shortage, and it is no longer counted. The limit and its threshold
+stay as they were.
 
 Reservations were checked too. For 154 builds with two or more measured peaks, 1.25 times
 the median of the earlier ones was 1.25 times the next peak at the median, and fell short

@@ -223,7 +223,8 @@ with its own LaneMemory peak, and idle servers leave by Bazel's `max_idle_secs`.
 
 Swapping means swap-out or occupancy growth above swap_thrashing_mib_per_min across
 a 60-second window, so pauses between bursts are not recovery and a burst
-right after start is not a sustained rate. Swap-in alone and
+right after start is not a sustained rate. Swap-out leaves out the pages macOS moves
+between swap files to delete one (`vm.compressor_swapper_reclaim_swapins`). Swap-in alone and
 old occupancy with no growth are not limits. Recovery needs both rates; a reset
 counter, a missing reading or a non-increasing timestamp produces no rate and
 leaves a known swapping state in place. Until the first rates exist, and five
