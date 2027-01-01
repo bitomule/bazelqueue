@@ -25,6 +25,10 @@ pub struct Config {
     /// Bazel's local action memory; unset, it follows `memory_capacity_mib`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_memory_mib: Option<u64>,
+    /// Memory a build starts with when what it usually peaks at is not free; unset, a
+    /// quarter of `memory_capacity_mib`. 0 makes it wait for its whole peak.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_slot_mib: Option<u64>,
     pub worker_instances: u32,
     pub managed: bool,
     pub pressure_recovery_samples: u32,
@@ -66,6 +70,7 @@ impl Default for Config {
             max_builds: 2.min(cpu as usize).min((budget / 256) as usize),
             jobs: 64,
             action_memory_mib: None,
+            memory_slot_mib: None,
             worker_instances: 2,
             managed: true,
             pressure_recovery_samples: 3,
@@ -111,6 +116,15 @@ impl Config {
     pub fn action_memory_mib(&self) -> u64 {
         self.action_memory_mib
             .unwrap_or_else(|| derived_action_memory(self.memory_capacity_mib))
+    }
+    /// Never below what a Bazel server alone needs.
+    pub fn memory_slot(&self) -> Option<u64> {
+        match self.memory_slot_mib {
+            Some(0) => None,
+            Some(slot) => Some(slot),
+            None => Some(self.memory_capacity_mib / 4),
+        }
+        .map(|slot| slot.max(FAST_LANE_MEMORY_MIB).min(self.memory_capacity_mib))
     }
     fn action_memory_problem(&self) -> Option<String> {
         let action = self.action_memory_mib?;

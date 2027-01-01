@@ -389,3 +389,20 @@ stay as they were.
 Reservations were checked too. For 154 builds with two or more measured peaks, 1.25 times
 the median of the earlier ones was 1.25 times the next peak at the median, and fell short
 in about a quarter of them. Lowering it would trade waits for swap, so it stays.
+
+## Memory slots, 1 January 2027
+
+Same host, v0.1.23, an hour after the change above. Three test runs had waited up to 95
+minutes asking for 5221, 10,218 and 11,264 MiB. The Mac never has that much free with other
+builds and apps open, so they could only start with the queue empty, and after four passes
+the rest waited for them too.
+
+| Finding | Evidence |
+|---|---|
+| Most builds are small | 1399 kept peaks: median 1302 MiB, 75 % up to 2653, 90 % up to 5864, highest 10,275 |
+| One large build made the next ones large | The 11,264 MiB came from the output base's last peak, 9026 MiB plus a quarter, not from the build that asked |
+| Large builds already run below their peak | A whole test run worked with 1403 MiB reserved while its server alone had a footprint of 1888 MiB |
+
+A reservation cannot stop a build from growing; it only decides when it starts. So a large
+build now starts with a slot of a quarter of the capacity, 2816 MiB here, one at a time.
+Three of them together could reach 27 GiB on this 18 GiB Mac, which is why the second waits.

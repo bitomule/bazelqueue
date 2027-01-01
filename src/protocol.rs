@@ -287,6 +287,7 @@ pub enum WaitKind {
     Capacity,
     DoesNotFit,
     Reserved,
+    LargeBuild,
     Disk,
 }
 
@@ -304,6 +305,7 @@ impl WaitKind {
             Self::Capacity => "reserved capacity",
             Self::DoesNotFit => "does not fit",
             Self::Reserved => "reserved",
+            Self::LargeBuild => "another large build",
             Self::Disk => "disk space",
         }
     }

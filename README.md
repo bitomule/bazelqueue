@@ -189,7 +189,8 @@ entered the queue) and `wait` with its `position`, a typed `kind` and the
 `disk` (low, almost full or unreadable disk), `cpu_overload`, `workspace_busy`,
 `waiting_for_memory`, `does_not_fit` (it needs more CPU or memory than is free
 now), `reserved` (it fits, but would delay an earlier job that does not; the
-reason names that job) or `capacity` (only in waits recorded by older versions).
+reason names that job), `large_build` (its usual peak is not free and another large
+build is running) or `capacity` (only in waits recorded by older versions).
 Plain `status` prints the same kind and reason after each queued job:
 
 ```text
@@ -257,6 +258,7 @@ ${EDITOR:-vi} ~/.local/state/bazelqueue/config.toml
 | `memory_capacity_mib` | The total estimated invocation memory budget. |
 | `action_memory_mib` | Memory Bazel may plan local actions against. Unset by default: it follows `memory_capacity_mib` (two thirds of it), so lowering the capacity lowers it too. Set by hand, it must fit `memory_capacity_mib`; when it does not, every command and `bazelqueue doctor` name the value to set and the file. A value equal to what older setups wrote for this Mac counts as unset. |
 | `jobs` | The cap on actions Bazel keeps in flight, cache checks included. Default: **64**; the reserved CPUs, not this, limit what runs locally. |
+| `memory_slot_mib` | Memory a build starts with when its usual peak is not free. Unset by default: a quarter of `memory_capacity_mib`, at least 1536 MiB. `0` makes it wait for its whole peak. |
 | `worker_instances` | Worker and multiplex-worker instance caps. |
 | `memory_safety_mib` | Free-memory margin, at least 5% of RAM. Default: **1024 MiB**. |
 | `count_compressible_memory` | Also count what macOS can free by compressing before its warning level, while the volume it swaps to keeps `disk_safety_mib` free. `false` counts free memory alone. Default: **true**. |
@@ -394,7 +396,15 @@ base remembers the peak of its latest three builds, and a new build there withou
 memory history of its own reserves that peak plus a quarter, never less than
 1536 MiB within its share. Peaks measured as resident size by older versions are
 discarded. A live server
-needs only what it will still grow. A build that does not fit waits for free memory instead of starting on a token
+needs only what it will still grow.
+
+**A large build does not wait for its whole peak.** One whose usual peak is above
+`memory_slot_mib` reserves that peak while it is free, and otherwise starts with a slot of
+that size, which also bounds the memory Bazel plans its actions against. Only one large
+build at a time may start that way: several growing together is what would exhaust the
+machine. The next one waits for it without holding smaller builds. What the build really
+uses counts as it grows, and the swap, pressure and disk limits hold whatever comes after.
+[Measurements](docs/admission-measurements.md#memory-slots-1-january-2027). A build that does not fit waits for free memory instead of starting on a token
 reservation. With no build running and nothing holding admission, one build may
 start below that figure, so that large apps cannot stop the queue for good. Reduced
 admission costs speed: sixteen Clang compilations took 25 s with

@@ -175,10 +175,61 @@ pub fn raise_to_measured(
                 .estimate
                 .is_some_and(|estimate| estimate.measured_memory)
     }) {
+        // The peak may come from a far larger build of this output base.
+        let most = config.memory_slot().unwrap_or(u64::MAX).max(unmeasured);
         let floor = measured(&job.request.lane)
-            .map_or(unmeasured, |peak| peak.max(unmeasured))
+            .map_or(unmeasured, |peak| peak.clamp(unmeasured, most))
             .min(limit);
         job.request.budget.memory_mib = job.request.budget.memory_mib.max(floor);
+    }
+}
+
+/// Whether this build is known to grow past a slot, or already has.
+fn is_large(job: &Job, slot_mib: u64, capacity: &Capacity) -> bool {
+    job.request
+        .budget
+        .estimate
+        .is_some_and(|estimate| estimate.measured_memory && estimate.memory_mib > slot_mib)
+        || capacity
+            .resident_mib
+            .get(&job.request.id)
+            .is_some_and(|resident| *resident > slot_mib)
+}
+
+/// A large build reserves its usual peak while that is free, and a slot when it is not:
+/// a busy Mac never frees a whole peak, and macOS's own signals stop what comes after.
+pub fn size_large(jobs: &mut [Job], config: &Config, capacity: &Capacity) {
+    let Some(slot) = config.memory_slot() else {
+        return;
+    };
+    let limit = admission_budget(config, capacity.pressure)
+        .memory_mib
+        .saturating_sub(capacity.run_memory_mib);
+    let active: u64 = jobs
+        .iter()
+        .filter(|job| job.holds_build_capacity())
+        .map(|job| capacity.occupied_mib(job))
+        .sum();
+    for job in jobs.iter_mut().filter(|job| {
+        job.state == "queued"
+            && job.metered()
+            && !job.request.budget.exclusive
+            && job.request.command != "exec"
+    }) {
+        let Some(peak) = job
+            .request
+            .budget
+            .estimate
+            .filter(|estimate| estimate.measured_memory && estimate.memory_mib > slot)
+            .map(|estimate| estimate.memory_mib)
+        else {
+            continue;
+        };
+        job.request.budget.memory_mib = peak;
+        let free = capacity.fresh_mib(job) <= capacity.new_memory_mib && active + peak <= limit;
+        if !free {
+            job.request.budget.memory_mib = slot.min(limit);
+        }
     }
 }
 
@@ -339,6 +390,8 @@ pub enum Hold {
         free_cpu: u32,
         free_memory_mib: u64,
     },
+    /// It would start below its usual peak, and this large build is already running.
+    LargeBuild { id: String },
     /// It fits, but starting it could delay this earlier job that does not.
     Reserved {
         id: String,
@@ -394,6 +447,24 @@ struct Rules<'a> {
 }
 
 impl Rules<'_> {
+    /// The large build already running that keeps this one waiting. Two that start below
+    /// their peak would grow together past what the machine has.
+    fn large_beside<'a>(
+        &self,
+        job: &Job,
+        active: &[&'a Job],
+        capacity: &Capacity,
+    ) -> Option<&'a Job> {
+        let slot = self.config.memory_slot()?;
+        if !is_large(job, slot, capacity) || job.request.budget.memory_mib > slot {
+            return None;
+        }
+        active
+            .iter()
+            .copied()
+            .find(|other| is_large(other, slot, capacity))
+    }
+
     fn limits(&self, budget: &Budget, load: &Load) -> (u32, u64) {
         if budget.exclusive {
             (
@@ -551,7 +622,8 @@ pub fn grants(jobs: &[Job], config: &Config, capacity: &Capacity) -> Grants {
     let mut load = Load::of(active.iter().copied(), capacity);
     if let Some(index) = second_while_swapping(jobs, capacity) {
         let job = &jobs[index];
-        if capacity.fresh_mib(job) <= capacity.new_memory_mib
+        if rules.large_beside(job, &active, capacity).is_none()
+            && capacity.fresh_mib(job) <= capacity.new_memory_mib
             && load
                 .memory_mib
                 .saturating_add(job.request.budget.memory_mib)
@@ -627,6 +699,16 @@ pub fn grants(jobs: &[Job], config: &Config, capacity: &Capacity) -> Grants {
         let budget = &job.request.budget;
         // Opaque work cannot be reduced, so it simply does not start here.
         if capacity.pressure == Pressure::Constrained && budget.exclusive {
+            continue;
+        }
+        // It waits for that build, not for capacity, so nobody is held on its account.
+        if let Some(large) = rules.large_beside(job, &active, capacity) {
+            holds.insert(
+                job.sequence,
+                Hold::LargeBuild {
+                    id: large.request.id.clone(),
+                },
+            );
             continue;
         }
         let fits = rules.fits(budget, &load);
@@ -788,6 +870,8 @@ pub fn waiting(
             },
             limited("reduced admission"),
         )
+    } else if let Some(Hold::LargeBuild { id }) = hold {
+        (WaitKind::LargeBuild, format!("large build {id} is running"))
     } else if capacity.fresh_mib(job) > capacity.new_memory_mib {
         (WaitKind::WaitingForMemory, "waiting for free memory".into())
     } else if let Some(Hold::DoesNotFit {
@@ -823,7 +907,7 @@ mod tests {
     use super::*;
     use crate::{
         platform::Identity,
-        protocol::{Budget, Priority, Request},
+        protocol::{Budget, Estimate, Priority, Request},
     };
     fn with_priority(mut job: Job, priority: Priority) -> Job {
         job.request.priority = priority;
@@ -1428,6 +1512,109 @@ mod tests {
         raise_to_measured(&mut jobs, &config(), &capacity(), |_| Some(500));
         assert_eq!(jobs[0].request.budget.memory_mib, 1024);
     }
+    /// The Mac of the 1 January measurements.
+    fn wide() -> Config {
+        Config {
+            cpu_capacity: 9,
+            memory_capacity_mib: 11_264,
+            max_builds: 2,
+            action_memory_mib: None,
+            ..Config::default()
+        }
+    }
+    fn peaking(sequence: u64, lane: &str, memory_mib: u64, state: &str) -> Job {
+        let mut job = job(sequence, lane, 2, false, state);
+        job.request.budget.memory_mib = memory_mib;
+        job.request.budget.estimate = Some(Estimate {
+            cpu: 2,
+            memory_mib,
+            measured_memory: true,
+        });
+        job
+    }
+    fn with_free(new_memory_mib: u64) -> Capacity {
+        Capacity {
+            new_memory_mib,
+            ..capacity()
+        }
+    }
+    #[test]
+    fn a_large_build_starts_in_a_slot_when_its_peak_is_not_free() {
+        let mut jobs = vec![
+            peaking(1, "a", 2000, "running"),
+            peaking(2, "b", 10_218, "queued"),
+        ];
+        size_large(&mut jobs, &wide(), &with_free(3000));
+        assert_eq!(jobs[1].request.budget.memory_mib, 2816);
+        assert_eq!(eligible(&jobs, &wide(), &with_free(3000)), vec![2]);
+        size_large(&mut jobs, &wide(), &with_free(2000));
+        assert!(eligible(&jobs, &wide(), &with_free(2000)).is_empty());
+    }
+    #[test]
+    fn a_large_build_keeps_its_whole_peak_while_it_is_free_or_slots_are_off() {
+        let mut jobs = vec![peaking(1, "a", 6000, "queued")];
+        size_large(&mut jobs, &wide(), &with_free(7000));
+        assert_eq!(jobs[0].request.budget.memory_mib, 6000);
+        let off = Config {
+            memory_slot_mib: Some(0),
+            ..wide()
+        };
+        size_large(&mut jobs, &off, &with_free(3000));
+        assert_eq!(jobs[0].request.budget.memory_mib, 6000);
+    }
+    #[test]
+    fn a_second_large_build_waits_for_the_first_without_holding_small_ones() {
+        let mut jobs = vec![
+            peaking(1, "a", 9000, "running"),
+            peaking(2, "b", 9000, "queued"),
+            peaking(3, "c", 1000, "queued"),
+        ];
+        jobs[0].request.budget.memory_mib = 2816;
+        jobs[1].passed = MAX_PASSES;
+        let free = with_free(5000);
+        size_large(&mut jobs, &wide(), &free);
+        let grants = grants(&jobs, &wide(), &free);
+        assert_eq!(grants.chosen, vec![3]);
+        assert!(grants.overtaken.is_empty());
+        assert_eq!(
+            waiting(&jobs[1], &jobs, &free, grants.holds.get(&2)),
+            (WaitKind::LargeBuild, "large build 1 is running".into())
+        );
+    }
+    #[test]
+    fn two_large_builds_queued_together_start_one_at_a_time() {
+        let mut jobs = vec![
+            peaking(1, "a", 9000, "queued"),
+            peaking(2, "b", 9000, "queued"),
+        ];
+        let free = with_free(6000);
+        size_large(&mut jobs, &wide(), &free);
+        assert_eq!(eligible(&jobs, &wide(), &free), vec![1]);
+    }
+    #[test]
+    fn a_build_that_outgrew_its_slot_counts_as_large() {
+        let mut jobs = vec![
+            peaking(1, "a", 1000, "running"),
+            peaking(2, "b", 9000, "queued"),
+        ];
+        let grown = Capacity {
+            resident_mib: [("1".to_owned(), 7000)].into(),
+            ..with_free(4000)
+        };
+        size_large(&mut jobs, &wide(), &grown);
+        assert!(eligible(&jobs, &wide(), &grown).is_empty());
+        size_large(&mut jobs, &wide(), &with_free(4000));
+        assert_eq!(eligible(&jobs, &wide(), &with_free(4000)), vec![2]);
+    }
+    #[test]
+    fn two_large_builds_run_together_when_both_peaks_are_free() {
+        let mut jobs = vec![
+            peaking(1, "a", 4000, "running"),
+            peaking(2, "b", 4000, "queued"),
+        ];
+        size_large(&mut jobs, &wide(), &with_free(5000));
+        assert_eq!(eligible(&jobs, &wide(), &with_free(5000)), vec![2]);
+    }
     #[test]
     fn a_build_short_of_free_memory_says_so() {
         let mut fast = job(1, "a", 1, false, "running");
@@ -1469,6 +1656,12 @@ mod tests {
     fn a_measured_peak_cannot_exceed_what_admission_could_ever_grant() {
         let mut jobs = vec![job(1, "a", 1, false, "queued")];
         raise_to_measured(&mut jobs, &config(), &capacity(), |_| Some(9000));
+        assert_eq!(jobs[0].request.budget.memory_mib, 1536);
+        let whole = Config {
+            memory_slot_mib: Some(0),
+            ..config()
+        };
+        raise_to_measured(&mut jobs, &whole, &capacity(), |_| Some(9000));
         assert_eq!(jobs[0].request.budget.memory_mib, 2048);
         jobs[0].request.budget.memory_mib = 1;
         raise_to_measured(&mut jobs, &config(), &constrained(), |_| Some(9000));
