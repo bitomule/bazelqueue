@@ -282,10 +282,14 @@ fn show(event: Event, json: bool) -> Result<()> {
         }
         if let Some(resources) = &snapshot.resources {
             println!(
-                "Memory available {} MiB | swap used {} MiB, growth {} MiB/min | swap in/out {}/{} MiB/min | disk free {} MiB | {}",
+                "Memory available {} MiB, {} MiB more by compressing | swap used {} MiB, growth {} MiB/min | swap in/out {}/{} MiB/min | disk free {} MiB | {}",
                 resources
                     .sample
                     .available_mib
+                    .map_or("unknown".into(), |value| value.to_string()),
+                resources
+                    .sample
+                    .compressible_mib
                     .map_or("unknown".into(), |value| value.to_string()),
                 resources
                     .sample

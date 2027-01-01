@@ -30,6 +30,8 @@ pub struct Config {
     pub pressure_recovery_samples: u32,
     pub constrained_divisor: u32,
     pub memory_safety_mib: u64,
+    /// Count what macOS can still free by compressing before its warning level.
+    pub count_compressible_memory: bool,
     pub swap_thrashing_mib_per_min: u64,
     pub disk_safety_mib: u64,
     /// Up-to-date checks and the runs they admit at once; 0 turns the fast lane off.
@@ -69,6 +71,7 @@ impl Default for Config {
             pressure_recovery_samples: 3,
             constrained_divisor: 4,
             memory_safety_mib: 1024,
+            count_compressible_memory: true,
             swap_thrashing_mib_per_min: 64,
             disk_safety_mib: 10240,
             fast_lane_slots: 2,

@@ -259,6 +259,7 @@ ${EDITOR:-vi} ~/.local/state/bazelqueue/config.toml
 | `jobs` | The cap on actions Bazel keeps in flight, cache checks included. Default: **64**; the reserved CPUs, not this, limit what runs locally. |
 | `worker_instances` | Worker and multiplex-worker instance caps. |
 | `memory_safety_mib` | Free-memory margin, at least 5% of RAM. Default: **1024 MiB**. |
+| `count_compressible_memory` | Also count what macOS can free by compressing before its warning level, while the volume it swaps to keeps `disk_safety_mib` free. `false` counts free memory alone. Default: **true**. |
 | `swap_thrashing_mib_per_min` | New builds wait while swap-out or swap growth, over the last 60 seconds, exceeds this rate. Default: **64 MiB/min**. |
 | `disk_safety_mib` | Below this free space on the output base of a build that has one, one build runs at a time; below half of it, new builds wait. The queue state only needs 1024 MiB. Default: **10240 MiB**. |
 | `fast_lane_slots` | Up-to-date checks, and the runs they admit, that may proceed outside the build capacity at once. Default: **2**; `0` turns the fast lane off. |
@@ -356,9 +357,14 @@ headroom. It stays closed under memory pressure, swapping, low disk and while
 draining.
 [Measurements](docs/admission-measurements.md#cheap-runs-behind-the-queue-6-december-2026).
 
-**Admission follows what the machine really has free.** Free memory is what macOS
+**Admission follows what the machine can really give.** Free memory is what macOS
 can hand over without compressing or swapping: free pages, file cache and
-purgeable pages. Bazel servers, Docker and other apps count because they occupy
+purgeable pages. To it the queue adds what compressing idle pages would free
+before macOS's own warning level, well before it has to swap; `status` shows both.
+That part stops counting when the volume macOS swaps to has less than
+`disk_safety_mib` free, and `count_compressible_memory = false` leaves it out.
+[How it is judged](docs/admission-measurements.md#memory-macos-can-compress-1-january-2027).
+Bazel servers, Docker and other apps count because they occupy
 it. Each admission checks that figure after the safety margin and growth still
 promised to active reservations.
 

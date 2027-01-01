@@ -203,7 +203,11 @@ counters from host_statistics64, swap occupancy from vm.swapusage, and CPU gauge
 Free memory is free + file-backed + purgeable pages, without counting speculative
 pages twice. kern.memorystatus_level is not used: it includes active anonymous
 pages, and reported 6819 MiB when only 2527 MiB could be had without compressing
-or swapping. The kernel returns fewer host_statistics64 fields than current
+or swapping. `resources::compressible_pages` adds the part of those anonymous pages
+that compressing would free before the warning level, from the same counters and
+`vm.compressor.pages_compressed_incore`; without that counter it adds nothing. It
+counts only while /System/Volumes/VM keeps `disk_safety_mib`, because builds writing
+to another disk leave that volume out of the disk limit. The kernel returns fewer host_statistics64 fields than current
 headers declare, so the sampler requires only those it reads. Disk space comes
 from statvfs on the output base of each live job once Bazel has named it, keeping the lowest;
 the state directory only has to keep 1 GiB free, so a full state disk holds builds but a small
