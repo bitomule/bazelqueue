@@ -575,6 +575,44 @@ mod tests {
     use super::*;
     use crate::protocol::Admission;
     #[test]
+    fn a_callers_event_files_are_known_in_every_format_and_source() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("w");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(workspace.join("MODULE.bazel"), "").unwrap();
+        std::fs::write(workspace.join(".bazelversion"), "8.4.2").unwrap();
+        std::fs::write(
+            workspace.join(".bazelrc"),
+            "build --build_event_text_file=/out/events.txt\n",
+        )
+        .unwrap();
+        let files = |args: &[&str]| {
+            let invocation = inspect(
+                args.iter().map(OsString::from).collect(),
+                &workspace,
+                &Config::default(),
+            );
+            caller_event_files(&invocation, &workspace, Some(&home))
+        };
+        assert_eq!(files(&["test", "//:x"]), [Path::new("/out/events.txt")]);
+        assert_eq!(
+            files(&[
+                "test",
+                "--build_event_json_file=events.json",
+                "--build_event_binary_file",
+                "/out/events.bin",
+                "//:x"
+            ]),
+            [
+                workspace.join("events.json"),
+                "/out/events.bin".into(),
+                "/out/events.txt".into()
+            ]
+        );
+    }
+    #[test]
     fn event_files_are_added_only_where_no_caller_or_bazelrc_chose_one() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("w");

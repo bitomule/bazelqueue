@@ -3998,21 +3998,22 @@ fn an_agent_learns_a_queued_result_from_one_backgrounded_call() {
 const RUNNING_OUT: u32 = 4;
 const WITH_ROOM: u32 = 1;
 
-/// A Mac whose memory readings the test writes, one virtual second apart.
+/// A Mac whose memory readings the test writes, up to four virtual seconds apart.
 struct Memory {
     second: u64,
 }
 impl Memory {
     fn new(harness: &mut Harness) -> Self {
         let mut memory = Self { second: 100 };
-        memory.read(harness, WITH_ROOM, 2);
+        memory.read(harness, WITH_ROOM, 8);
         memory
     }
     /// Waits until the coordinator has judged each reading, so none is skipped.
     fn read(&mut self, harness: &mut Harness, pressure: u32, seconds: u64) -> Snapshot {
         let mut last = None;
-        for _ in 0..seconds {
-            self.second += 1;
+        let end = self.second + seconds;
+        while self.second < end {
+            self.second = end.min(self.second + 4);
             let at_ms = self.second * 1000;
             let sample = serde_json::json!({"at_ms":at_ms,"pressure":pressure,"total_mib":18432,"available_mib":12000,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":4096,"disk_free_mib":1048576});
             platform::atomic_write(
@@ -4099,7 +4100,7 @@ fn when_memory_runs_out_the_newest_build_goes_back_and_its_caller_still_gets_exi
     });
     assert!(fs::metadata(&newest.events).unwrap().len() > 0);
 
-    memory.read(&mut harness, RUNNING_OUT, 11);
+    memory.read(&mut harness, RUNNING_OUT, 15);
     let waiting = harness.wait(|s| job(s, "newest").state == "queued");
     let SentBack::Done(shortage) = job(&waiting, "newest").sent_back else {
         panic!("{:?}", job(&waiting, "newest"));
@@ -4136,7 +4137,7 @@ fn when_memory_runs_out_the_newest_build_goes_back_and_its_caller_still_gets_exi
 
     first.write_all(b"F").unwrap();
     assert!(finished(older.client).status.success());
-    memory.read(&mut harness, WITH_ROOM, 1);
+    memory.read(&mut harness, WITH_ROOM, 8);
     let mut again = Harness::accepted(&newest.listener);
     let mut last = Harness::accepted(&later.listener);
     let started = harness.snapshot().unwrap();
@@ -4175,9 +4176,9 @@ fn a_spike_of_critical_pressure_and_a_lone_build_stop_nothing() {
     let mut harness = Harness::new(2);
     let mut memory = Memory::new(&mut harness);
     let (older, mut first, newest, mut second) = two_running(&mut harness);
-    memory.read(&mut harness, RUNNING_OUT, 5);
+    memory.read(&mut harness, RUNNING_OUT, 12);
     memory.read(&mut harness, 2, 20);
-    memory.read(&mut harness, RUNNING_OUT, 5);
+    memory.read(&mut harness, RUNNING_OUT, 12);
     second.write_all(b"F").unwrap();
     assert!(finished(newest.client).status.success());
     harness.wait(|s| job(s, "newest").terminal());
@@ -4194,9 +4195,9 @@ fn a_build_still_stopping_keeps_its_reservation_and_a_cancel_ends_it_there() {
     let mut memory = Memory::new(&mut harness);
     survives_interrupt(&harness, "newest");
     let (older, mut first, newest, mut second) = two_running(&mut harness);
-    memory.read(&mut harness, RUNNING_OUT, 11);
+    memory.read(&mut harness, RUNNING_OUT, 15);
     harness.wait(|s| matches!(job(s, "newest").sent_back, SentBack::Stopping(_)));
-    let stopping = memory.read(&mut harness, RUNNING_OUT, 12);
+    let stopping = memory.read(&mut harness, RUNNING_OUT, 16);
     if matches!(job(&stopping, "newest").sent_back, SentBack::Stopping(_)) {
         assert!(job(&stopping, "newest").holds_build_capacity());
         assert!(
@@ -4231,13 +4232,13 @@ fn a_returned_build_cancelled_in_the_queue_never_runs_again() {
     let mut harness = Harness::new(2);
     let mut memory = Memory::new(&mut harness);
     let (older, mut first, newest, _stopped) = two_running(&mut harness);
-    memory.read(&mut harness, RUNNING_OUT, 11);
+    memory.read(&mut harness, RUNNING_OUT, 15);
     harness.wait(|s| job(s, "newest").state == "queued");
     platform::signal_pid(newest.client.id(), libc::SIGINT);
     harness.wait(|s| job(s, "newest").terminal());
     first.write_all(b"F").unwrap();
     assert!(finished(older.client).status.success());
-    memory.read(&mut harness, WITH_ROOM, 2);
+    memory.read(&mut harness, WITH_ROOM, 8);
     assert_eq!(runs(&newest), 1);
     assert_eq!(finished(newest.client).status.signal(), Some(libc::SIGINT));
 }
@@ -4248,7 +4249,7 @@ fn a_guardian_that_dies_while_its_build_stops_leaves_the_reservation_until_it_ha
     let mut memory = Memory::new(&mut harness);
     survives_interrupt(&harness, "newest");
     let (older, mut first, newest, mut second) = two_running(&mut harness);
-    memory.read(&mut harness, RUNNING_OUT, 11);
+    memory.read(&mut harness, RUNNING_OUT, 15);
     let stopping = harness.wait(|s| matches!(job(s, "newest").sent_back, SentBack::Stopping(_)));
     platform::signal_pid(job(&stopping, "newest").request.owner.pid, libc::SIGKILL);
     let orphan = harness.wait(|s| job(s, "newest").state == "quarantined");
@@ -4257,7 +4258,7 @@ fn a_guardian_that_dies_while_its_build_stops_leaves_the_reservation_until_it_ha
     let client = job(&orphan, "newest").child.clone().unwrap();
     until(|| !platform::alive(&client));
     // Its Bazel server is this test's own process, which recovery cannot verify.
-    let unverified = memory.read(&mut harness, WITH_ROOM, 2);
+    let unverified = memory.read(&mut harness, WITH_ROOM, 8);
     assert!(job(&unverified, "newest").holds_build_capacity());
     assert_eq!(runs(&newest), 1);
     first.write_all(b"F").unwrap();
@@ -4271,7 +4272,7 @@ fn a_coordinator_restarted_while_a_build_stops_still_takes_it_back() {
     let mut memory = Memory::new(&mut harness);
     survives_interrupt(&harness, "newest");
     let (older, mut first, newest, mut second) = two_running(&mut harness);
-    memory.read(&mut harness, RUNNING_OUT, 11);
+    memory.read(&mut harness, RUNNING_OUT, 15);
     harness.wait(|s| matches!(job(s, "newest").sent_back, SentBack::Stopping(_)));
     harness.daemon.kill().unwrap();
     harness.daemon.wait().unwrap();
@@ -4282,7 +4283,7 @@ fn a_coordinator_restarted_while_a_build_stops_still_takes_it_back() {
     });
     first.write_all(b"F").unwrap();
     assert!(finished(older.client).status.success());
-    memory.read(&mut harness, WITH_ROOM, 2);
+    memory.read(&mut harness, WITH_ROOM, 8);
     let mut again = Harness::accepted(&newest.listener);
     again.write_all(b"F").unwrap();
     assert_eq!(runs(&newest), 2);
@@ -4296,15 +4297,16 @@ fn each_build_goes_back_once_however_long_the_shortage_lasts() {
     let (older, _first, newest, _second) = two_running(&mut harness);
     let mut again = Vec::new();
     for (name, build) in [("newest", &newest), ("older", &older)] {
-        memory.read(&mut harness, RUNNING_OUT, 11);
+        memory.read(&mut harness, RUNNING_OUT, 15);
         harness.wait(|s| matches!(job(s, name).sent_back, SentBack::Done(_)));
-        memory.read(&mut harness, WITH_ROOM, 2);
+        memory.read(&mut harness, WITH_ROOM, 8);
         again.push(Harness::accepted(&build.listener));
         harness.wait(|s| job(s, name).state == "running");
     }
     let still = memory.read(&mut harness, RUNNING_OUT, 40);
     for name in ["older", "newest"] {
         assert_eq!(job(&still, name).state, "running");
+        assert!(matches!(job(&still, name).sent_back, SentBack::Done(_)));
     }
     for stream in &mut again {
         stream.write_all(b"F").unwrap();
@@ -4417,12 +4419,12 @@ fn native_test_sent_back_keeps_its_passed_tests_and_empties_its_event_file() {
             })
         })
     });
-    memory.read(&mut harness, RUNNING_OUT, 11);
+    memory.read(&mut harness, RUNNING_OUT, 15);
     harness.wait(|s| job(s, "newest").state == "queued");
     assert_eq!(fs::metadata(&events).unwrap().len(), 0);
     first.write_all(b"F").unwrap();
     assert!(finished(older).status.success());
-    memory.read(&mut harness, WITH_ROOM, 2);
+    memory.read(&mut harness, WITH_ROOM, 8);
     let mut again = Harness::accepted(&listeners[1]);
     again.write_all(b"F").unwrap();
     let output = finished(newest);

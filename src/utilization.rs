@@ -215,6 +215,18 @@ mod tests {
         }
     }
     #[test]
+    fn builds_sent_back_are_counted_over_the_day() {
+        let mut usage = Utilization::default();
+        usage.record_sent_back(3_599_000);
+        usage.record_sent_back(3_601_000);
+        assert_eq!(usage.hours.len(), 2);
+        assert_eq!(
+            Day::of(&usage.hours).describe().unwrap(),
+            "Last 24 h | sent back to the queue for lack of memory: 2"
+        );
+    }
+
+    #[test]
     fn waits_add_up_per_job_and_reason_and_runs_keep_reserved_beside_measured() {
         let mut usage = Utilization::default();
         let held = |time, memory, reduced| Observation {

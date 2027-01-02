@@ -601,6 +601,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_build_that_went_back_to_the_queue_says_what_the_stopped_run_took() {
+        let mut returned = summary(0);
+        returned.sent_back = 1;
+        returned.sent_back_ran_ms = Some(42_000);
+        let line = returned.lines(None).remove(0);
+        assert!(
+            line.contains(" ran=1m05s sent_back=1 (out of memory) discarded=42.0s failed=0"),
+            "{line}"
+        );
+        let written = serde_json::to_string(&summary(0)).unwrap();
+        assert!(!written.contains("sent_back"), "{written}");
+    }
+
     fn aged(path: &Path, now: SystemTime, age: Duration) {
         fs::write(path, "{}").unwrap();
         fs::File::options()

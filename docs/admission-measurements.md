@@ -505,9 +505,9 @@ The two recordings, through the real rule with each reading held until the next 
 | Recording | Readings | Critical | Builds stopped |
 |---|---|---|---|
 | 1 January, every 2 s, 25 minutes | 736 | 1 | 0 |
-| 2 January, every 10 s, 25 minutes, load up to 102 | 147 | 0 | 0 |
+| 2 January, every 10 s, 81 minutes, load up to 108 | 473 | 0 | 0 |
 
-In the second one a new process started in 60 ms at worst and a 10 ms sleep ended at most 5.6 ms
+In the second one a new process started in 118 ms at worst and a sleep ended at most 23 ms
 late, so the Mac responded well throughout.
 
 Neither recording contains a collapse. That ten seconds come early enough is a conclusion from
