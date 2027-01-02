@@ -71,9 +71,9 @@ pub async fn frontend(
     let mut continuation = signal(SignalKind::from_raw(libc::SIGCONT))?;
     let result = loop {
         tokio::select! {
-        result=child.wait()=>break result?,
-        _=terminate.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGTERM)},
-        _=interrupt.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGINT)},
+            result=child.wait()=>break result?,
+            _=terminate.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGTERM)},
+            _=interrupt.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGINT)},
         _=hangup.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGHUP)},
         _=continuation.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGCONT)},
         }
@@ -96,10 +96,10 @@ async fn registration(paths: &Paths, request: &Request) -> Result<protocol::Fram
 
 /// Notices must never abort a guardian whose caller closed its stderr.
 macro_rules! report {
-($($argument:tt)*) => {{
-use std::io::Write;
-let _ = writeln!(std::io::stderr(), $($argument)*);
-}};
+    ($($argument:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($argument)*);
+    }};
 }
 
 /// Queue notices for one request. Off a terminal (agents, redirected logs) the
@@ -622,11 +622,11 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
         let requested;
         loop {
             let event = tokio::select! {
-            event=protocol::receive::<_,Event>(&mut stream)=>event,
-            _=frontend.read(&mut eof)=>{finish(&paths,&ledger,130,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGINT));},
-            _=interrupt.recv()=>{finish(&paths,&ledger,130,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGINT));},
-            _=terminate.recv()=>{finish(&paths,&ledger,143,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGTERM));},
-            _=hangup.recv()=>{finish(&paths,&ledger,129,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGHUP));},
+                event=protocol::receive::<_,Event>(&mut stream)=>event,
+                _=frontend.read(&mut eof)=>{finish(&paths,&ledger,130,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGINT));},
+                _=interrupt.recv()=>{finish(&paths,&ledger,130,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGINT));},
+                _=terminate.recv()=>{finish(&paths,&ledger,143,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGTERM));},
+                _=hangup.recv()=>{finish(&paths,&ledger,129,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGHUP));},
             };
             let event = match event {
                 Ok(event) => event,
@@ -834,34 +834,34 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
         let mut cancellation_deadline = None;
         let status = loop {
             tokio::select! {
-            result=child.wait()=>break result?,
-            _=memory_samples.tick(),if measured.is_some()=>{
-            if let Some((server,_))=&measured {peak_memory_mib=peak_memory_mib.max(platform::process_memory(&[platform::current_server(server)]));}
-            },
-            _=child_changes.recv()=>{if platform::stopped(child_identity.pid)&& let Some(terminal)=&terminal {terminal.suspend_caller();}},
-            _=continuation.recv()=>{if let Some(terminal)=&terminal {if terminal.caller_foreground() {terminal.foreground(child_identity.pid);}let _=platform::signal_group(child_identity.pid,libc::SIGCONT);}},
-            event=protocol::receive::<_,Event>(&mut stream)=> {
-            match event {
-            Ok(Event::Cancel)=>{cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
-            Ok(Event::Stalled {stall})=>if ledger.stall.is_none() {ledger.stall=Some(stall);cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
-            Ok(Event::Return {..})=>if !returning && ledger.sent_back==0 {returning=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
-            Err(_)=>{
-            if let Ok(mut new)=registration(&paths,&request).await {
-            let _=protocol::send(&mut new,&Message::Running {child:child_identity.clone(),progress:progress.clone()}).await;
-            stream=new;
-            }else {sleep(Duration::from_millis(100)).await;}
-            },
-            _=>{},
-            }
-            }
-            _=frontend.read(&mut eof),if !cancelled=>{cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
-            _=interrupt.recv()=>{cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
-            _=terminate.recv()=>{cancelled=true;cancellation_signal=libc::SIGTERM;let _=platform::signal_group(child_identity.pid,libc::SIGTERM);},
-            _=hangup.recv()=>{cancelled=true;cancellation_signal=libc::SIGHUP;let _=platform::signal_group(child_identity.pid,libc::SIGHUP);},
-            _=sleep(Duration::from_millis(100)),if cancelled || returning=>{
-            let deadline=cancellation_deadline.get_or_insert_with(||tokio::time::Instant::now()+Duration::from_secs(10));
-            if tokio::time::Instant::now()>=*deadline {let _=platform::signal_group(child_identity.pid,libc::SIGKILL);}
-            }
+                result=child.wait()=>break result?,
+                _=memory_samples.tick(),if measured.is_some()=>{
+                    if let Some((server,_))=&measured {peak_memory_mib=peak_memory_mib.max(platform::process_memory(&[platform::current_server(server)]));}
+                },
+                _=child_changes.recv()=>{if platform::stopped(child_identity.pid)&& let Some(terminal)=&terminal {terminal.suspend_caller();}},
+                _=continuation.recv()=>{if let Some(terminal)=&terminal {if terminal.caller_foreground() {terminal.foreground(child_identity.pid);}let _=platform::signal_group(child_identity.pid,libc::SIGCONT);}},
+                event=protocol::receive::<_,Event>(&mut stream)=> {
+                    match event {
+                        Ok(Event::Cancel)=>{cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
+                        Ok(Event::Stalled {stall})=>if ledger.stall.is_none() {ledger.stall=Some(stall);cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
+                        Ok(Event::Return {..})=>if !returning && ledger.sent_back==0 {returning=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
+                        Err(_)=>{
+                            if let Ok(mut new)=registration(&paths,&request).await {
+                                let _=protocol::send(&mut new,&Message::Running {child:child_identity.clone(),progress:progress.clone()}).await;
+                                stream=new;
+                            }else {sleep(Duration::from_millis(100)).await;}
+                        },
+                        _=>{},
+                    }
+                }
+                _=frontend.read(&mut eof),if !cancelled=>{cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
+                _=interrupt.recv()=>{cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
+                _=terminate.recv()=>{cancelled=true;cancellation_signal=libc::SIGTERM;let _=platform::signal_group(child_identity.pid,libc::SIGTERM);},
+                _=hangup.recv()=>{cancelled=true;cancellation_signal=libc::SIGHUP;let _=platform::signal_group(child_identity.pid,libc::SIGHUP);},
+                _=sleep(Duration::from_millis(100)),if cancelled || returning=>{
+                    let deadline=cancellation_deadline.get_or_insert_with(||tokio::time::Instant::now()+Duration::from_secs(10));
+                    if tokio::time::Instant::now()>=*deadline {let _=platform::signal_group(child_identity.pid,libc::SIGKILL);}
+                }
             }
         };
         drop(terminal);
@@ -876,23 +876,23 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
             tokio::pin!(stopped);
             let ended = loop {
                 tokio::select! {
-                _ = &mut stopped => break None,
-                event = protocol::receive::<_, Event>(&mut stream) => match event {
-                Ok(Event::Cancel) => break Some((130, libc::SIGINT)),
-                Ok(Event::Stalled { stall }) => {
-                ledger.stall = Some(stall);
-                break Some((stall::EXIT_CODE, stall::EXIT_CODE << 8));
-                }
-                Err(_) => match registration(&paths, &request).await {
-                Ok(new) => stream = new,
-                Err(_) => sleep(Duration::from_millis(100)).await,
-                },
-                _ => {}
-                },
-                _ = frontend.read(&mut eof) => break Some((130, libc::SIGINT)),
-                _ = interrupt.recv() => break Some((130, libc::SIGINT)),
-                _ = terminate.recv() => break Some((143, libc::SIGTERM)),
-                _ = hangup.recv() => break Some((129, libc::SIGHUP)),
+                    _ = &mut stopped => break None,
+                    event = protocol::receive::<_, Event>(&mut stream) => match event {
+                        Ok(Event::Cancel) => break Some((130, libc::SIGINT)),
+                        Ok(Event::Stalled { stall }) => {
+                            ledger.stall = Some(stall);
+                            break Some((stall::EXIT_CODE, stall::EXIT_CODE << 8));
+                        }
+                        Err(_) => match registration(&paths, &request).await {
+                            Ok(new) => stream = new,
+                            Err(_) => sleep(Duration::from_millis(100)).await,
+                        },
+                        _ => {}
+                    },
+                    _ = frontend.read(&mut eof) => break Some((130, libc::SIGINT)),
+                    _ = interrupt.recv() => break Some((130, libc::SIGINT)),
+                    _ = terminate.recv() => break Some((143, libc::SIGTERM)),
+                    _ = hangup.recv() => break Some((129, libc::SIGHUP)),
                 }
             };
             if let Some((code, status)) = ended {
@@ -966,16 +966,16 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
             drop(permit);
             let target_status = loop {
                 tokio::select! {
-                result=target.wait()=>break result?,
+                    result=target.wait()=>break result?,
                 _=child_changes.recv()=>{if platform::stopped(target_identity.pid)&& let Some(terminal)=&terminal {terminal.suspend_caller();}},
                 _=continuation.recv()=>{if let Some(terminal)=&terminal {if terminal.caller_foreground() {terminal.foreground(target_identity.pid);}let _=platform::signal_group(target_identity.pid,libc::SIGCONT);}},
-                _=frontend.read(&mut eof)=>{let _=platform::signal_group(target_identity.pid,libc::SIGINT);},
-                _=terminate.recv()=>{let _=platform::signal_group(target_identity.pid,libc::SIGTERM);},
-                _=interrupt.recv()=>{let _=platform::signal_group(target_identity.pid,libc::SIGINT);},
-                event=protocol::receive::<_,Event>(&mut stream)=>match event {
-                Ok(Event::Cancel)=>{let _=platform::signal_group(target_identity.pid,libc::SIGINT);},
-                Err(_)=>{if let Ok(mut new)=registration(&paths,&request).await {let _=protocol::send(&mut new,&Message::RunPhase {child:target_identity.clone()}).await;stream=new;}else{sleep(Duration::from_millis(100)).await;}},
-                _=>{},
+                    _=frontend.read(&mut eof)=>{let _=platform::signal_group(target_identity.pid,libc::SIGINT);},
+                    _=terminate.recv()=>{let _=platform::signal_group(target_identity.pid,libc::SIGTERM);},
+                    _=interrupt.recv()=>{let _=platform::signal_group(target_identity.pid,libc::SIGINT);},
+                    event=protocol::receive::<_,Event>(&mut stream)=>match event {
+                    Ok(Event::Cancel)=>{let _=platform::signal_group(target_identity.pid,libc::SIGINT);},
+                    Err(_)=>{if let Ok(mut new)=registration(&paths,&request).await {let _=protocol::send(&mut new,&Message::RunPhase {child:target_identity.clone()}).await;stream=new;}else{sleep(Duration::from_millis(100)).await;}},
+                    _=>{},
                 },
                 }
             };
@@ -1147,16 +1147,16 @@ async fn hook_lock(
             }
         }
         tokio::select! {
-        _=sleep(Duration::from_millis(25))=>{},
-        _=frontend.read(&mut eof)=>return Ok(None),
-        _=interrupt.recv()=>return Ok(None),
-        _=terminate.recv()=>return Ok(None),
-        _=hangup.recv()=>return Ok(None),
-        event=protocol::receive::<_,Event>(stream)=>match event {
-        Ok(Event::Cancel)=>return Ok(None),
-        Err(_)=>*stream=registration(paths, request).await?,
-        _=>{},
-        },
+            _=sleep(Duration::from_millis(25))=>{},
+            _=frontend.read(&mut eof)=>return Ok(None),
+            _=interrupt.recv()=>return Ok(None),
+            _=terminate.recv()=>return Ok(None),
+            _=hangup.recv()=>return Ok(None),
+            event=protocol::receive::<_,Event>(stream)=>match event {
+                Ok(Event::Cancel)=>return Ok(None),
+                Err(_)=>*stream=registration(paths, request).await?,
+                _=>{},
+            },
         }
     }
 }
@@ -1197,17 +1197,17 @@ async fn run_hooks(
         let mut deadline = None;
         let status = loop {
             tokio::select! {
-            result=child.wait()=>break result?,
-            _=frontend.read(&mut eof), if !cancelled=>cancelled=true,
-            _=interrupt.recv()=>cancelled=true,
-            _=terminate.recv()=>cancelled=true,
-            _=hangup.recv()=>cancelled=true,
-            event=protocol::receive::<_,Event>(stream)=>match event {
-            Ok(Event::Cancel)=>cancelled=true,
-            Err(_)=>{*stream=registration(paths, request).await?; let message=if state=="preparing" {Message::Preparing {child:identity.clone()}} else {Message::Running {child:identity.clone(),progress:None}}; protocol::send(stream,&message).await?;},
-            _=>{},
-            },
-            _=sleep(Duration::from_millis(100)), if cancelled=>{},
+                result=child.wait()=>break result?,
+                _=frontend.read(&mut eof), if !cancelled=>cancelled=true,
+                _=interrupt.recv()=>cancelled=true,
+                _=terminate.recv()=>cancelled=true,
+                _=hangup.recv()=>cancelled=true,
+                event=protocol::receive::<_,Event>(stream)=>match event {
+                    Ok(Event::Cancel)=>cancelled=true,
+                    Err(_)=>{*stream=registration(paths, request).await?; let message=if state=="preparing" {Message::Preparing {child:identity.clone()}} else {Message::Running {child:identity.clone(),progress:None}}; protocol::send(stream,&message).await?;},
+                    _=>{},
+                },
+                _=sleep(Duration::from_millis(100)), if cancelled=>{},
             }
             if cancelled {
                 let until = deadline
@@ -1427,7 +1427,7 @@ mod tests {
         .unwrap();
         assert!(
             matches!(protocol::receive::<_,Message>(&mut receiver).await.unwrap(),
-Message::Finish {code:36,stopped:true,reason:Some(reason)} if reason=="disk full writing completion receipt")
+            Message::Finish {code:36,stopped:true,reason:Some(reason)} if reason=="disk full writing completion receipt")
         );
     }
 
