@@ -576,6 +576,12 @@ that ends sooner leaves its turn at once, and most runs last a second or two.
 **CPUs.** With three CPUs for every build, one alone leaves the Mac idle; with nine, each of
 several builds runs nine actions at once. So a build starts with what is idle then.
 
+**First run with it.** 25 minutes of ordinary work on the same host, against the 40 before with
+`memory_slot_mib = 3072` and 3 CPUs per build. Before, builds waited for free memory in 50 of 179
+readings, 46 of them with load under 66. With the rule, only swap traffic held a build, in 6 of 145
+readings: one minute. Load was 36 on average and 81 at most, against 35 and 96. Few builds
+were asked for, never more than three at once, so this says nothing yet about a full queue.
+
 **Bazel's load scheduling still ignores macOS's load.** Forty actions that sleep 4 seconds,
 `--jobs=64`, `cpu=11`, Bazel 10.0.0rc5, with the Mac's CPU at 87 to 97 %: 11 at once without
 `--experimental_cpu_load_scheduling` and 22 with it, where a working one would start fewer. That version fixes deadlocks of

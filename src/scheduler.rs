@@ -300,7 +300,7 @@ pub fn waiting(
         limited()
     } else if jobs
         .iter()
-        .any(|other| other.holds_capacity() && other.request.lane == job.request.lane)
+        .any(|other| other.holds_capacity() && other.request.shares_lane(&job.request))
     {
         (WaitKind::WorkspaceBusy, "workspace is busy".into())
     } else if !capacity.pressure.adds_builds() && jobs.iter().any(Job::holds_metered_capacity) {
@@ -583,6 +583,13 @@ mod tests {
                 (kind, limit.reason().into())
             );
         }
+    }
+    #[test]
+    fn a_build_says_its_workspace_is_busy_when_another_output_base_of_it_builds() {
+        let mut jobs = vec![job(1, "a", 1536, "running"), job(2, "b", 1536, "queued")];
+        jobs[1].request.workspace = jobs[0].request.workspace.clone();
+        assert!(eligible(&jobs, &plenty()).is_empty());
+        assert_eq!(why(&jobs[1], &jobs, &plenty()), "workspace is busy");
     }
     #[test]
     fn the_next_build_starts_once_the_last_one_has_shown_what_it_takes() {
