@@ -488,8 +488,8 @@ and any limitations are recorded in the validation evidence below.
 
 | Layer | Checks | Evidence covered |
 |---|---:|---|
-| Unit | 239 | Scheduling, sending a build back on lack of memory, injected recovery/liveness, resource samples, utilization and wait accounting, per-target memory estimates, framing, configuration and persistent drain state. |
-| Process E2E | 71 | FIFO/rank, footprint of a server tree, per-job waits, action memory advice, priority overtaking, warning parallelism, pressure/swap recovery, a build sent back and run again, cancellation, restart, raw argument bytes, retained executables and failure diagnostics. |
+| Unit | 184 | Scheduling, sending a build back on lack of memory, injected recovery/liveness, resource samples, utilization and wait accounting, per-target memory estimates, framing, configuration and persistent drain state. |
+| Process E2E | 70 | FIFO/rank, footprint of a server tree, per-job waits, action memory advice, priority overtaking, warning parallelism, pressure/swap recovery, a build sent back and run again, cancellation, restart, raw argument bytes, retained executables and failure diagnostics. |
 | Installation | 17 | Interrupted setup, rollback, upgrades, original backups and shell activation. |
 | Interactive PTY | 3 | Terminal input, Ctrl-C and Ctrl-Z/fg in a real shell. |
 | Native Bazel | 15 per version | Parallel held actions under warning, paused guardians, interrupted retirement, orphan recovery, a test sent back and run again, and run handoff; matrix: 8.4.2 and 9.2.0. |
