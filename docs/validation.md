@@ -103,7 +103,7 @@ directories. Bazel declares the source inputs and serializes these local tests;
 results are not cached, while Cargo compilation remains incremental. This is a
 local bridge, not a remote/hermetic Rust toolchain. Native tests need an explicit
 `BAZELQUEUE_TEST_BAZEL` and `BAZELQUEUE_TEST_VERSION`. `//:regression` runs the
-unreadable-shell regressions, including a check against accidentally empty test
+older-version state regressions, including a check against accidentally empty test
 filters. Package checks also run through Bazel with an explicit archive/version.
 The pinned controller runs the native matrix on both backend versions.
 `//:controller` also analyzes an isolated workspace with Bazel 9.2.0 and a

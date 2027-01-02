@@ -5,6 +5,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{platform::Identity, stall::Stall};
 use std::{
+    collections::BTreeMap,
     io,
     path::PathBuf,
     pin::Pin,
@@ -267,8 +268,12 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<Wait>,
     /// Milliseconds this job spent queued, by what held it.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub waited_ms: std::collections::BTreeMap<WaitKind, u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "waited"
+    )]
+    pub waited_ms: BTreeMap<WaitKind, u64>,
 }
 
 /// What holds a queued job, for programs; `Wait::reason` is the same fact for people.
@@ -277,18 +282,32 @@ pub struct Job {
 pub enum WaitKind {
     Draining,
     Maintenance,
-    LegacyDraining,
     MemoryHeld,
     ReducedAdmission,
     CpuOverload,
     WorkspaceBusy,
     WaitingForMemory,
-    /// Kept for waits recorded before the kinds below existed.
-    Capacity,
     DoesNotFit,
     Reserved,
     LargeBuild,
     Disk,
+    /// Also what a wait recorded by another version, of a kind unknown here, reads as.
+    #[serde(other)]
+    Capacity,
+}
+
+/// Sums the kinds that read as the same one, which a plain map would overwrite.
+pub fn waited<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<WaitKind, u64>, D::Error> {
+    use serde::de::IntoDeserializer;
+    let mut waited = BTreeMap::new();
+    for (name, ms) in BTreeMap::<String, u64>::deserialize(deserializer)? {
+        *waited
+            .entry(WaitKind::deserialize(name.into_deserializer())?)
+            .or_default() += ms;
+    }
+    Ok(waited)
 }
 
 impl WaitKind {
@@ -296,7 +315,6 @@ impl WaitKind {
         match self {
             Self::Draining => "queue draining",
             Self::Maintenance => "maintenance",
-            Self::LegacyDraining => "legacy calls draining",
             Self::MemoryHeld => "memory held",
             Self::ReducedAdmission => "reduced admission",
             Self::CpuOverload => "CPU overload",
@@ -420,7 +438,6 @@ pub struct Snapshot {
     pub resources: Option<Box<crate::resources::Signals>>,
     #[serde(default)]
     pub utilization: Vec<crate::utilization::Hour>,
-    pub legacy: Vec<Identity>,
     #[serde(default)]
     pub reaped: u64,
     pub jobs: Vec<Job>,
@@ -549,6 +566,22 @@ mod tests {
         assert_eq!(job.request.predicted_wall_ms, None);
     }
     #[test]
+    fn waits_of_an_unknown_kind_from_another_version_keep_their_time() {
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "sequence":1,"state":"queued","child":null,"server":null,"code":null,"cancel":false,
+            "request":{"id":"1","owner":{"pid":1,"birth":"b"},"lane":"l","workspace":"w",
+            "command":"test","prepared":true,"budget":{"cpu":1,"memory_mib":256,"exclusive":false}},
+            "wait":{"position":1,"kind":"legacy_draining","reason":"r","since_ms":5},
+            "waited_ms":{"capacity":100,"disk":7,"legacy_draining":20}
+        }))
+        .unwrap();
+        assert_eq!(job.wait.unwrap().kind, WaitKind::Capacity);
+        assert_eq!(
+            job.waited_ms,
+            [(WaitKind::Capacity, 120), (WaitKind::Disk, 7)].into()
+        );
+    }
+    #[test]
     fn requests_without_a_priority_are_normal_and_priorities_round_trip() {
         let request = serde_json::json!({
             "id":"1","owner":{"pid":1,"birth":"b"},"lane":"l","workspace":"w",
@@ -569,7 +602,7 @@ mod tests {
     #[test]
     fn snapshots_from_coordinators_without_a_version_still_decode() {
         let snapshot: Snapshot = serde_json::from_str(
-            r#"{"daemon":{"pid":7,"birth":"b"},"drained":true,"pressure":"normal","cpu_capacity":1,"memory_capacity_mib":1024,"legacy":[],"jobs":[]}"#,
+            r#"{"daemon":{"pid":7,"birth":"b"},"drained":true,"pressure":"normal","cpu_capacity":1,"memory_capacity_mib":1024,"jobs":[]}"#,
         )
         .unwrap();
         assert_eq!(snapshot.version, "");

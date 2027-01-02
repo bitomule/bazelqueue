@@ -36,19 +36,12 @@ coordinator when it accepts the configuration; otherwise it names the process
 to stop and the command to run, and leaves the transaction pending so the next
 setup retries the replacement. Preserve the backend's opt-stable absolute path.
 
-On this Mac, --migrate records existing shell shim process birth identities and
-adds the existing cache guard and bounded external-rc synchronization as optional
-local hooks. Hooks run before native server discovery, one invocation at a time
-under a hook lock, inside the request's own reservation; they never reserve the
-whole machine.
+On this Mac, --migrate adds the existing cache guard and bounded external-rc
+synchronization as optional local hooks. Hooks run before native server discovery,
+one invocation at a time under a hook lock, inside the request's own reservation;
+they never reserve the whole machine.
 A hook may, for example, choose where a checkout's Bazel output base lives; see "Preflight hooks" in the README.
-A persistent source-script watcher also catches legacy calls arriving during
-the cutover, including relative script paths. The old processes are allowed to finish; new requests wait while their ownership
-remains active. A live shell whose arguments cannot be read counts as legacy
-work: requests wait in the queue until it exits or becomes readable, and the
-build that hit it is never failed for it. A shell that exited or whose PID was
-reused since it was listed is ignored. The old slot TTL is not used to grant new capacity. Original
-scripts and symlink targets are backed up privately; caches and credentials are
+Original scripts and symlink targets are backed up privately; caches and credentials are
 not moved into this repository.
 
 New configurations target two large invocations, leave one logical CPU free and

@@ -185,12 +185,13 @@ and reason. `status --json` includes those details in the retained job records.
 Each queued job there also carries `queued_at_ms` (Unix milliseconds when it
 entered the queue) and `wait` with its `position`, a typed `kind` and the
 `reason` text for people. `kind` is one of `draining`, `maintenance`,
-`legacy_draining`, `memory_held`, `reduced_admission` (swap or memory pressure),
+`memory_held`, `reduced_admission` (swap or memory pressure),
 `disk` (low, almost full or unreadable disk), `cpu_overload`, `workspace_busy`,
 `waiting_for_memory`, `does_not_fit` (it needs more CPU or memory than is free
 now), `reserved` (it fits, but would delay an earlier job that does not; the
 reason names that job), `large_build` (its usual peak is not free and another large
-build is running) or `capacity` (only in waits recorded by older versions).
+build is running) or `capacity` (also how waits recorded by another version, of a
+kind this one does not have, are read).
 Plain `status` prints the same kind and reason after each queued job:
 
 ```text
@@ -267,6 +268,10 @@ ${EDITOR:-vi} ~/.local/state/bazelqueue/config.toml
 | `fast_lane_slots` | Up-to-date checks, and the runs they admit, that may proceed outside the build capacity at once. Default: **2**; `0` turns the fast lane off. |
 | `log_limit_bytes` | Size above which `daemon.log` moves to `daemon.log.1` (one backup, replaced each time); checked when the coordinator starts and while it runs. Default: **8388608** (8 MiB). |
 | `stall_minutes` | Minutes without Bazel events, `command.log` output or CPU before a job is cut as a time failure. Default: **10**; `0` turns detection off. macOS only. Bazel 9 writes no `command.log` by default, so a job there with child processes and a connected client is not cut. |
+
+Settings this version does not know, such as a misspelled one or one an older version
+wrote, change nothing: `bazelqueue doctor`, `config show` and `setup` name them, and
+`setup` leaves them out of the file it writes.
 
 A lone supported build can receive the wide profile. Concurrent managed builds
 use smaller reservations; their budgets remain fixed once execution starts.
@@ -411,8 +416,6 @@ admission costs speed: sixteen Clang compilations took 25 s with
 2 CPU / 2304 MiB against 16 s with 8 CPU / 9 GiB. [Method and admission research](docs/admission-measurements.md).
 
 Recovery takes effect on the next safe sample. Existing grants remain unchanged.
-The legacy `pressure_recovery_samples` setting is accepted but no longer delays
-recovery.
 
 `bazelqueue status` and `status --json` show hourly utilization for the latest
 24 hours: observed time, time with a build running, reserved CPU and memory, and

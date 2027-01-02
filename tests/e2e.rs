@@ -93,7 +93,6 @@ impl Harness {
             memory_capacity_mib: 4096,
             action_memory_mib: Some(2048),
             max_builds: parallel,
-            pressure_recovery_samples: 1,
             ..Config::default()
         }
         .save(&paths)
@@ -1406,7 +1405,7 @@ fn doctor_warns_of_an_action_memory_that_no_longer_fits_before_a_build_fails() {
 
 #[test]
 fn upgrade_replaces_a_coordinator_that_rejects_the_new_configuration() {
-    let harness = Harness::with_coordinator(1, Some("legacy"));
+    let harness = Harness::with_coordinator(1, Some("unversioned"));
     let previous = harness.snapshot().unwrap();
     assert_eq!(previous.version, "");
     let status = harness.command().arg("status").output().unwrap();
@@ -3440,26 +3439,62 @@ fn run_footprint_counts_charged_memory_of_server_descendants_not_mapped_files() 
 }
 
 #[test]
-fn hot_migration_tracks_late_legacy_calls_across_coordinator_restart() {
-    let mut harness = Harness::new(1);
-    let shim = harness.root.path().join("bazelisk");
-    let json = serde_json::to_string(&vec![shim.clone()]).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+fn the_state_of_an_older_version_loads_and_a_shell_running_its_shim_holds_nothing() {
+    let mut harness = Harness::seeded(1, None, |state| {
+        fs::write(
+            state.join("config.toml"),
+            format!(
+                "backend = {:?}\ncpu_capacity = 8\nmemory_capacity_mib = 4096\nmax_builds = 1\npressure_recovery_samples = 3\nlegacy = []\n",
+                env!("CARGO_BIN_EXE_fixture-backend")
+            ),
+        )
         .unwrap();
-    assert!(matches!(
-        runtime
-            .block_on(coordinator::control(
-                &harness.paths,
-                "track-legacy",
-                Some(json)
-            ))
-            .unwrap(),
-        Event::Ack
-    ));
-    let socket = harness.sockets.path().join("legacy.sock");
+        let database = rusqlite::Connection::open(state.join("queue.sqlite3")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); PRAGMA user_version=1;",
+            )
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let hour = now / 3_600_000 * 3_600_000;
+        for (key, value) in [
+            (
+                "legacy_shims",
+                serde_json::json!([state.parent().unwrap().join("bazelisk")]),
+            ),
+            (
+                "utilization",
+                serde_json::json!({"hours": [{
+                    "start_unix_ms": hour, "observed_ms": 1000, "busy_ms": 0,
+                    "reserved_cpu_percent_ms": 0.0, "reserved_memory_percent_ms": 0.0,
+                    "host_cpu_percent_ms": 0.0, "host_cpu_observed_ms": 0,
+                    "waited_ms": {"legacy_draining": 5000}
+                }]}),
+            ),
+        ] {
+            database
+                .execute(
+                    "INSERT INTO settings(key,value) VALUES(?1,?2)",
+                    [key, &value.to_string()],
+                )
+                .unwrap();
+        }
+    });
+    let waited: u64 = harness
+        .snapshot()
+        .unwrap()
+        .utilization
+        .iter()
+        .flat_map(|hour| hour.waited_ms.values())
+        .sum();
+    assert_eq!(waited, 5000);
+
+    let socket = harness.sockets.path().join("shim.sock");
     let listener = UnixListener::bind(&socket).unwrap();
+    let shim = harness.root.path().join("bazelisk");
     fs::write(
         &shim,
         format!(
@@ -3469,78 +3504,19 @@ fn hot_migration_tracks_late_legacy_calls_across_coordinator_restart() {
         ),
     )
     .unwrap();
-    let mut legacy = Command::new("/bin/bash")
-        .args(["-euo", "pipefail"])
-        .arg("bazelisk")
-        .current_dir(harness.root.path())
-        .spawn()
-        .unwrap();
+    let mut shell = Command::new("/bin/bash").arg(&shim).spawn().unwrap();
     let mut held = Harness::accepted(&listener);
-    let successor = harness.spawn_hold("successor");
-    let snapshot = harness.wait(|s| {
-        s.jobs.iter().any(|job| job.state == "queued")
-            && s.legacy.iter().any(|owner| owner.pid == legacy.id())
-    });
-    assert!(snapshot.jobs.iter().all(|job| job.state == "queued"));
-    assert!(successor.accept().is_err());
-    harness.daemon.kill().unwrap();
-    harness.daemon.wait().unwrap();
-    harness.wait(|s| {
-        s.legacy.iter().any(|owner| owner.pid == legacy.id())
-            && s.jobs.iter().any(|job| job.state == "queued")
-    });
-    assert!(successor.accept().is_err());
-    held.write_all(b"F").unwrap();
-    assert!(legacy.wait().unwrap().success());
-    let mut admitted = Harness::accepted(&successor);
-    admitted.write_all(b"F").unwrap();
-    assert!(harness.children[0].wait().unwrap().success());
-}
-
-#[test]
-fn legacy_watcher_ignores_shim_paths_passed_as_unrelated_script_data() {
-    let mut harness = Harness::new(1);
-    let shim = harness.root.path().join("bazelisk");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime
-        .block_on(coordinator::control(
-            &harness.paths,
-            "track-legacy",
-            Some(serde_json::to_string(&vec![shim.clone()]).unwrap()),
-        ))
-        .unwrap();
-    let socket = harness.sockets.path().join("unrelated.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let other = harness.root.path().join("other.sh");
-    fs::write(
-        &other,
-        format!(
-            "{} hold {}; result=$?; exit $result\n",
-            env!("CARGO_BIN_EXE_fixture-backend"),
-            socket.display()
-        ),
-    )
-    .unwrap();
-    let mut unrelated = Command::new("/bin/bash")
-        .arg(other)
-        .arg(shim)
-        .spawn()
-        .unwrap();
-    let mut held = Harness::accepted(&listener);
-    let successor = harness.spawn_hold("successor");
-    let mut admitted = Harness::accepted(&successor);
-    assert!(harness.snapshot().unwrap().legacy.is_empty());
+    let build = harness.spawn_hold("build");
+    let mut admitted = Harness::accepted(&build);
+    assert!(shell.try_wait().unwrap().is_none());
     admitted.write_all(b"F").unwrap();
     assert!(harness.children[0].wait().unwrap().success());
     held.write_all(b"F").unwrap();
-    assert!(unrelated.wait().unwrap().success());
+    assert!(shell.wait().unwrap().success());
 }
 
 #[test]
-fn an_unreadable_live_shell_holds_a_checked_build_in_the_queue_instead_of_failing_it() {
+fn draining_holds_a_checked_build_in_the_queue_instead_of_failing_it() {
     let mut harness = Harness::new(1);
     fs::write(
         harness.paths.root.join("resources.json"),
@@ -3573,8 +3549,7 @@ fn an_unreadable_live_shell_holds_a_checked_build_in_the_queue_instead_of_failin
         .unwrap();
     harness.children.push(build);
     let mut checking = Harness::accepted(&checker);
-    let unreadable = harness.paths.root.join("legacy-unreadable");
-    fs::write(&unreadable, b"").unwrap();
+    control(&harness, "drain");
     checking.write_all(b"F").unwrap();
 
     let deadline = Instant::now() + START_DEADLINE;
@@ -3604,7 +3579,6 @@ fn an_unreadable_live_shell_holds_a_checked_build_in_the_queue_instead_of_failin
         );
         std::thread::yield_now();
     };
-    assert!(snapshot.legacy.is_empty());
     assert_not_started(&holder);
     let id = snapshot
         .jobs
@@ -3629,7 +3603,7 @@ fn an_unreadable_live_shell_holds_a_checked_build_in_the_queue_instead_of_failin
             .any(|job| job.request.id == id && job.state == "queued")
     );
     assert!(waiter.try_wait().unwrap().is_none());
-    fs::remove_file(&unreadable).unwrap();
+    control(&harness, "resume");
     let mut admitted = Harness::accepted(&holder);
     admitted.write_all(b"F").unwrap();
     assert!(harness.children[0].wait().unwrap().success());

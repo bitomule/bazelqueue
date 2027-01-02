@@ -118,14 +118,14 @@ fn run() -> Result<()> {
             let unit = harnesses(
                 false,
                 Some("bazelqueue"),
-                Some("a_failed_legacy_discovery_queues_a_prepared_check_instead_of_failing_it"),
+                Some("a_configuration_of_an_older_version_loads_and_names_what_it_ignores"),
                 false,
             );
             let e2e = harnesses(
                 true,
                 Some("e2e"),
                 Some(
-                    "an_unreadable_live_shell_holds_a_checked_build_in_the_queue_instead_of_failing_it",
+                    "the_state_of_an_older_version_loads_and_a_shell_running_its_shim_holds_nothing",
                 ),
                 false,
             );

@@ -14,7 +14,11 @@ pub struct Hour {
     pub host_cpu_percent_ms: f64,
     pub host_cpu_observed_ms: u64,
     /// Milliseconds queued jobs spent waiting, summed over jobs, by what held them.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::protocol::waited"
+    )]
     pub waited_ms: BTreeMap<WaitKind, u64>,
     /// Measured builds that ended this hour, their summed reservations and peaks.
     #[serde(default)]

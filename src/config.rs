@@ -14,7 +14,7 @@ use std::{
 const FAST_LANE_MEMORY_MIB: u64 = 1536;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     pub backend: PathBuf,
     pub bazel_backend: Option<PathBuf>,
@@ -31,7 +31,6 @@ pub struct Config {
     pub memory_slot_mib: Option<u64>,
     pub worker_instances: u32,
     pub managed: bool,
-    pub pressure_recovery_samples: u32,
     pub constrained_divisor: u32,
     pub memory_safety_mib: u64,
     /// Count what macOS can still free by compressing before its warning level.
@@ -45,7 +44,9 @@ pub struct Config {
     /// Size above which `daemon.log` moves to `daemon.log.1`.
     pub log_limit_bytes: u64,
     pub hooks: Vec<Hook>,
-    pub legacy: Vec<platform::Identity>,
+    /// Settings this version does not know: they change nothing and are never written back.
+    #[serde(flatten, skip_serializing)]
+    pub unknown: toml::Table,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,7 +74,6 @@ impl Default for Config {
             memory_slot_mib: None,
             worker_instances: 2,
             managed: true,
-            pressure_recovery_samples: 3,
             constrained_divisor: 4,
             memory_safety_mib: 1024,
             count_compressible_memory: true,
@@ -83,7 +83,7 @@ impl Default for Config {
             stall_minutes: 10,
             log_limit_bytes: 8 << 20,
             hooks: Vec::new(),
-            legacy: Vec::new(),
+            unknown: toml::Table::new(),
         }
     }
 }
@@ -112,6 +112,12 @@ impl Config {
         }
         config.validate()?;
         Ok(config)
+    }
+    pub fn unknown_settings(&self) -> Option<String> {
+        (!self.unknown.is_empty()).then(|| {
+            let names: Vec<_> = self.unknown.keys().map(String::as_str).collect();
+            format!("unknown settings ignored: {}", names.join(", "))
+        })
     }
     pub fn action_memory_mib(&self) -> u64 {
         self.action_memory_mib
@@ -153,7 +159,6 @@ impl Config {
             || self.max_builds == 0
             || !(1..=5000).contains(&self.jobs)
             || self.worker_instances == 0
-            || self.pressure_recovery_samples == 0
             || self.constrained_divisor == 0
             || self.memory_safety_mib == 0
             || self.swap_thrashing_mib_per_min == 0
@@ -346,6 +351,25 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+    #[test]
+    fn a_configuration_of_an_older_version_loads_and_names_what_it_ignores() {
+        let text = "cpu_capacity = 7\nmemory_capacity_mib = 9216\nmax_builds = 2\nlegacy = []\npressure_recovery_samples = 3\n";
+        let config = Config::parse(text, 9216, Path::new("config.toml")).unwrap();
+        assert_eq!(config.cpu_capacity, 7);
+        assert_eq!(
+            config.unknown_settings().unwrap(),
+            "unknown settings ignored: legacy, pressure_recovery_samples"
+        );
+        let saved = toml::to_string_pretty(&config).unwrap();
+        let rewritten = Config::parse(&saved, 9216, Path::new("config.toml")).unwrap();
+        assert_eq!(rewritten.unknown_settings(), None);
+        assert_eq!(rewritten.cpu_capacity, 7);
+    }
+    #[test]
+    fn a_setting_of_the_wrong_type_is_rejected_by_name() {
+        let error = Config::parse("jobs = \"many\"\n", 9216, Path::new("config.toml")).unwrap_err();
+        assert!(format!("{error:#}").contains("jobs"), "{error:#}");
     }
     #[test]
     fn jobs_stay_within_what_bazel_accepts() {

@@ -215,7 +215,6 @@ pub fn replay(history: &[Run], scenario: Scenario) -> Outcome {
             };
             let capacity = Capacity {
                 pressure,
-                legacy_active: false,
                 drained: false,
                 run_memory_mib: 0,
                 new_memory_mib: scenario.headroom_mib,
