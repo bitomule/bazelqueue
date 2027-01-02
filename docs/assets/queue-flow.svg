@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="300" viewBox="0 0 1280 300" role="img" aria-labelledby="title description">
   <title id="title">From a Bazel call to an admitted build</title>
-  <desc id="description">A call enters the shared user queue and waits with a position and reason. Available CPU and memory permit real Bazel execution. The caller receives the original exit code or signal.</desc>
+  <desc id="description">A call enters the shared user queue and waits with a position and reason. Free memory permits real Bazel execution. The caller receives the original exit code or signal.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#76a7bd"/></marker>
   </defs>
@@ -18,13 +18,13 @@
     <rect x="340" y="70" width="250" height="120" rx="12" fill="#13312f" stroke="#49e2b6"/>
     <text x="465" y="112" font-size="22" font-weight="700" fill="#dcfff2">Shared user queue</text>
     <text x="465" y="149" font-size="16" fill="#a6d3c4">Position + waiting reason</text>
-    <text x="635" y="46" font-size="14" fill="#49e2b6">Budget available</text>
+    <text x="635" y="46" font-size="14" fill="#49e2b6">Memory free</text>
     <rect x="680" y="70" width="250" height="120" rx="12" fill="#162233" stroke="#38516c"/>
     <text x="805" y="112" font-size="22" font-weight="700" fill="#edf4fc">Real Bazel</text>
     <text x="805" y="149" font-size="16" fill="#a3b9ce">Foreground input / output</text>
     <rect x="1000" y="70" width="240" height="120" rx="12" fill="#162233" stroke="#38516c"/>
     <text x="1120" y="112" font-size="22" font-weight="700" fill="#edf4fc">Caller result</text>
     <text x="1120" y="149" font-size="16" fill="#a3b9ce">Original exit code / signal</text>
-    <text x="465" y="271" font-size="15" fill="#a3b9ce">Busy or memory pressure? Keep waiting.</text>
+    <text x="465" y="271" font-size="15" fill="#a3b9ce">No room in memory? Keep waiting.</text>
   </g>
 </svg>

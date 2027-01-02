@@ -808,7 +808,10 @@ pub async fn doctor(paths: &Paths) -> Result<()> {
     println!("Backend: {}", config.backend.display());
     println!("State: {}", paths.root.display());
     println!("Pressure sensor: {:?}", platform::pressure());
-    println!("Configured concurrency: {}", config.max_builds);
+    println!(
+        "Memory free for a build to start: at most {} MiB",
+        config.memory_slot()
+    );
     if let Some(unknown) = config.unknown_settings() {
         println!("{unknown}");
     }

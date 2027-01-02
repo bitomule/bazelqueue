@@ -61,11 +61,11 @@ Use an absolute backend path that does not resolve back to a queue shim.
 
 ## What waiting looks like
 
-An illustrative call from an agent while another workspace occupies the budget:
+An illustrative call from an agent while other builds occupy the memory:
 
 ```text
 $ bazelisk test //app:all 2> build.log
-bazelqueue: queued 4242-1792672532967253000 at position 2 (waiting: needs 6 CPU / 8192 MiB, 2 CPU / 3072 MiB free)
+bazelqueue: queued 4242-1792672532967253000 at position 2 (waiting: needs 2816 MiB of free memory to start)
 bazelqueue: this call exits when the build ends and then prints a `bazelqueue: finished` summary with each failure and its log; wait for it instead of polling status, pgrep or the log
 bazelqueue: started 4242-1792672532967253000 after 3m12s in queue
 INFO: …Bazel's own output…
@@ -78,15 +78,15 @@ Queue notices and the summary go to **stderr**, so stdout remains available for
 scripts and pipes. The calling agent stays attached to the command while it
 waits. In a terminal, every position change is shown as it happens.
 
-![Queue flow: callers wait for CPU and memory capacity, then real Bazel runs and returns its original result.](docs/assets/queue-flow.svg)
+![Queue flow: callers wait for free memory, then real Bazel runs and returns its original result.](docs/assets/queue-flow.svg)
 
 | Situation | Queue behavior |
 |---|---|
-| Several agents use different worktrees | CPU and memory reservations determine which calls fit. A call that fits may pass one that does not, at most four times; same-server calls of the same priority keep FIFO order. |
-| A build is more urgent than the queue ahead of it | Give it `BAZELQUEUE_PRIORITY=high` (or `bazelqueue exec --priority high -- ...`). In the queue, higher priority goes first and arrival order breaks ties; it takes the next free slot but never cuts a running build, and low disk, swap and CPU limits apply to it like to any other call. `low` waits behind `normal` and `high`, with no aging. |
-| A call only reads (`query`, `cquery`, `aquery`, `info`, `mod graph` and the other `mod` query types) | It starts at once. `mod tidy` rewrites MODULE.bazel and queues like a whole-machine job. |
+| Several agents use different worktrees | A call starts when the Mac has free memory for it now. One that fits may pass one that does not, at most four times; same-server calls of the same priority keep FIFO order. |
+| A build is more urgent than the queue ahead of it | Give it `BAZELQUEUE_PRIORITY=high` (or `bazelqueue exec --priority high -- ...`). In the queue, higher priority goes first and arrival order breaks ties; it takes the next free slot but never cuts a running build, and the memory and disk limits apply to it like to any other call. `low` waits behind `normal` and `high`, with no aging. |
+| A call only reads (`query`, `cquery`, `aquery`, `info`, `mod graph` and the other `mod` query types) | It starts at once. `mod tidy` rewrites MODULE.bazel and queues like a build. |
 | A build or test has nothing to rebuild | Bazel's own up-to-date check runs in a small fast-lane slot; if it passes, the call starts at once instead of waiting behind other builds. |
-| The machine runs short | High CPU load halves new work. Critical pressure, macOS writing to swap or low disk space admit one smaller build, only with nothing else of the queue running. A disk almost full or a sensor without data hold new builds. Running ones keep their reservation, and the next safe sample restores full admission. |
+| The machine runs short | New builds wait for memory; running ones are left alone. Critical memory pressure or low disk space admit a build only with nothing else of the queue running. A disk almost full or a sensor without data hold new builds. A busy CPU and swap hold nothing: macOS shares the CPU, and the Mac's free memory already says whether there is room. |
 | The caller disappears | Its owned backend is cancelled. Capacity is retained until completion or verified recovery. |
 | A dead build leaves processes behind | Once a minute the coordinator ends processes that have no parent and were built in, or are running an action of, a Bazel output base with no live server, even if that folder was deleted. An orphaned action ends with everything below it. `bazelqueue status` says how many it ended. |
 | A build stops progressing | With no Bazel events, output or CPU for `stall_minutes`, the call exits with 124 (`TIMEOUT`) and its hung server is killed. A slow test keeps running: Bazel's progress lines count as output. |
@@ -185,18 +185,17 @@ and reason. `status --json` includes those details in the retained job records.
 Each queued job there also carries `queued_at_ms` (Unix milliseconds when it
 entered the queue) and `wait` with its `position`, a typed `kind` and the
 `reason` text for people. `kind` is one of `draining`, `maintenance`,
-`memory_held`, `reduced_admission` (swap or memory pressure),
-`disk` (low, almost full or unreadable disk), `cpu_overload`, `workspace_busy`,
-`waiting_for_memory`, `does_not_fit` (it needs more CPU or memory than is free
-now), `reserved` (it fits, but would delay an earlier job that does not; the
-reason names that job), `large_build` (its usual peak is not free and another large
-build is running) or `capacity` (also how waits recorded by another version, of a
+`memory_held` (critical memory pressure or an unreadable sensor),
+`disk` (low, almost full or unreadable disk), `workspace_busy`,
+`waiting_for_memory` (the Mac does not have what it needs to start), `reserved`
+(it fits, but waits for an earlier job that does not; the reason names that job)
+or `capacity` (also how waits recorded by another version, of a
 kind this one does not have, are read).
 Plain `status` prints the same kind and reason after each queued job:
 
 ```text
-4242-1 queued test 9 CPU 5740 MiB /src/app | waiting (does not fit): needs 9 CPU / 5740 MiB, 6 CPU / 9830 MiB free
-4243-1 queued test 3 CPU 1500 MiB /src/lib | waiting (reserved): held for 4242-1, which needs 9 CPU / 5740 MiB
+4242-1 queued test 9 CPU 2816 MiB /src/app | waiting (waiting for free memory): needs 2816 MiB of free memory to start
+4243-1 queued test 9 CPU 1500 MiB /src/lib | waiting (reserved): held for 4242-1, which waits for free memory
 ```
 Every job also keeps `waited_ms`: the milliseconds it spent queued under each
 `kind`. All of these fields are additive.
@@ -254,16 +253,14 @@ ${EDITOR:-vi} ~/.local/state/bazelqueue/config.toml
 
 | Setting | Controls |
 |---|---|
-| `max_builds` | Target concurrency for large managed builds. Default: **2** (bounded by machine size); smaller estimated runs can share remaining capacity. |
-| `cpu_capacity` | The total CPU token budget shared by admitted builds. |
-| `memory_capacity_mib` | The total estimated invocation memory budget. |
+| `cpu_capacity` | The CPUs each build may use. macOS shares them between builds running at once. Default: all but one. |
+| `memory_capacity_mib` | The memory `action_memory_mib` and `memory_slot_mib` are derived from. It is not a total that running builds share: the Mac's free memory is. |
 | `action_memory_mib` | Memory Bazel may plan local actions against. Unset by default: it follows `memory_capacity_mib` (two thirds of it), so lowering the capacity lowers it too. Set by hand, it must fit `memory_capacity_mib`; when it does not, every command and `bazelqueue doctor` name the value to set and the file. A value equal to what older setups wrote for this Mac counts as unset. |
-| `jobs` | The cap on actions Bazel keeps in flight, cache checks included. Default: **64**; the reserved CPUs, not this, limit what runs locally. |
-| `memory_slot_mib` | Memory a build starts with when its usual peak is not free. Unset by default: a quarter of `memory_capacity_mib`, at least 1536 MiB. `0` makes it wait for its whole peak. |
+| `jobs` | The cap on actions Bazel keeps in flight, cache checks included. Default: **64**; `cpu_capacity`, not this, limits what runs locally. |
+| `memory_slot_mib` | The most free memory a build needs to start. Unset by default (or `0`): a quarter of `memory_capacity_mib`, at least 1536 MiB. |
 | `worker_instances` | Worker and multiplex-worker instance caps. |
 | `memory_safety_mib` | Free-memory margin, at least 5% of RAM. Default: **1024 MiB**. |
 | `count_compressible_memory` | Also count what macOS can free by compressing before its warning level, while the volume it swaps to keeps `disk_safety_mib` free. `false` counts free memory alone. Default: **true**. |
-| `swap_thrashing_mib_per_min` | New builds wait while swap-out or swap growth, over the last 60 seconds, exceeds this rate. Default: **64 MiB/min**. |
 | `disk_safety_mib` | Below this free space on the output base of a build that has one, one build runs at a time; below half of it, new builds wait. The queue state only needs 1024 MiB. Default: **10240 MiB**. |
 | `fast_lane_slots` | Up-to-date checks, and the runs they admit, that may proceed outside the build capacity at once. Default: **2**; `0` turns the fast lane off. |
 | `log_limit_bytes` | Size above which `daemon.log` moves to `daemon.log.1` (one backup, replaced each time); checked when the coordinator starts and while it runs. Default: **8388608** (8 MiB). |
@@ -273,70 +270,44 @@ Settings this version does not know, such as a misspelled one or one an older ve
 wrote, change nothing: `bazelqueue doctor`, `config show` and `setup` name them, and
 `setup` leaves them out of the file it writes.
 
-A lone supported build can receive the wide profile. Concurrent managed builds
-use smaller reservations; their budgets remain fixed once execution starts.
-Proven stricter direct numeric caller limits are preserved.
 New configurations leave one CPU free and reserve total RAM minus the safety
-margin. Existing configuration values are preserved on upgrade; set
-`max_builds = 2` to share a previously serial configuration.
+margin. Existing values are preserved on upgrade. `max_builds` and
+`swap_thrashing_mib_per_min`, from older versions, no longer do anything.
 
 **Cache checks do not wait for CPUs.** Bazel counts every action against
 `--jobs`, including the ones it only looks up and downloads from the disk or
 remote cache. bazelqueue therefore passes `--jobs` from `jobs` (64 by default)
-and limits local work with `--local_resources=cpu=N,memory=M` from the
-reservation. Tests are not capped at two: `--local_test_jobs=0` lets each test
-reserve its CPUs from the same budget, one by default or N with a `cpu:N` tag.
-A `--local_test_jobs` given on the command line is kept, up to the reserved
-CPUs.
+and limits local work with `--local_resources=cpu=N,memory=M`, from
+`cpu_capacity` and `action_memory_mib`. Tests are not capped at two:
+`--local_test_jobs=0` lets each test take its CPUs from the same figure, one by
+default or N with a `cpu:N` tag. A `--local_test_jobs` given on the command line
+is kept, up to `cpu_capacity`.
 
-**`--jobs=1` does not request a 1 CPU reservation.** It limits Bazel to one
-action in flight, including cache work. That action can use several CPUs
-(for example, a test tagged `cpu:4`) and substantial memory, and the server and
-workers also consume resources. The queue therefore sizes CPU and memory
-separately from `--jobs`; `--jobs 1`, `-j=1` and `-j 1` have the same meaning.
-The direct limit still reaches Bazel as 1. `--local_test_jobs=1` limits local
-test concurrency, not the build's reservation either.
+**Every build may use the whole CPU.** Two builds at once both get `cpu_capacity`
+and macOS divides the time between them, so the one left alone speeds up by
+itself. A fixed part, chosen at the start, would stay small after the others end.
+Bazel's own `--experimental_cpu_load_scheduling` is not used: on macOS it
+misreads the CPU. [Measurements](docs/admission-measurements.md#admission-by-the-memory-the-mac-has-now-2-january-2027).
 
-For example, with 6 CPU / 8192 MiB and `max_builds = 1`, a test with no history
-can request the whole budget despite `--jobs=1`. Another running request of
-1 CPU / 1536 MiB prevents it from starting under that serial configuration.
-To allow large managed calls to share, edit the configuration shown above and
-set `max_builds = 2`. Before execution, a queued managed call can then receive
-the remaining 5 CPU / 6656 MiB, subject to measured memory and pressure checks.
-This is a concurrency setting for the whole queue, not a per-call CPU request.
-An already running build keeps its grant until it finishes.
-
-For smaller reservations of repeated calls, let the queue learn their measured
-usage as described below: on that 6 CPU / 8192 MiB budget, a low-use history
-produces 2 CPU / 2730 MiB and can share even with `max_builds = 1`.
-There is currently no per-invocation flag to request exactly 1 CPU / 1536 MiB.
-Lowering `cpu_capacity` and `memory_capacity_mib` lowers the whole queue's
-budget, not just one call. Do not use another state directory or a direct
-backend invocation to bypass accounting. Unsupported versions and
-opaque resource overrides retain exclusive compatibility admission; neither
-`--jobs=1` nor `max_builds = 2` makes those calls share.
+**Stricter limits of a call are kept.** `--jobs=1`, `-j1`, `--local_test_jobs=1`
+and worker limits reach Bazel as given. They do not change the memory a build
+needs to start: one action can use several CPUs and a lot of memory, and the
+server and workers also use it. A call with its own `--local_resources`, or on an
+unsupported Bazel version, runs with its arguments unchanged and is admitted like
+any other.
 
 **Repeated builds and tests are sized from their last runs.** When a managed
-build or test ends, bazelqueue records how many cores its Bazel server, workers,
-actions and tests kept busy on average. The next run of the same command,
-targets and flags in the same repository (any of its worktrees) reserves 1.25
-times the busiest of the last three runs, at least 2 CPUs, with memory in the
-same proportion when it has no memory history: a cached test run on an 8 CPU /
-9 GiB budget asks for 2 CPU and 2304 MiB. Once the same command, targets and
-flags have run, memory is 1.25 times the median of their last three peaks
-instead, and the larger peak of another build in the same worktree no longer
-raises it. Flags that pick tests or shape their output rather than what gets
-built (`--test_filter`, `--test_arg`, `--test_output`, `--test_env`,
-`--runs_per_test`, `--[no]cache_test_results`, `--build_event_json_file`,
-`--execution_log_json_file`) do not count, so runs that only change them share
-one history. A run with no history of its own reserves 1.25 times the median of
-the latest nine runs of the same command in the same repository. Estimated runs
-share the machine by CPU and memory instead of taking a `max_builds` slot, so
-several small test runs execute side by side. A run held back by its own estimate
-requests more next time (a run trimmed by memory pressure does not), but a
-full-machine estimate is divided when other lanes are waiting.
-A run in a repository with no history of its command receives the same fair
-share. History lives in
+build or test ends, bazelqueue records the peak memory of its Bazel server,
+workers, actions and tests. The next run of the same command, targets and flags
+in the same repository (any of its worktrees) is expected to need 1.25 times the
+median of the last three peaks. Flags that pick tests or shape their output
+rather than what gets built (`--test_filter`, `--test_arg`, `--test_output`,
+`--test_env`, `--runs_per_test`, `--[no]cache_test_results`,
+`--build_event_json_file`, `--execution_log_json_file`) do not count, so runs that
+only change them share one history. A run with no history of its own is expected to
+need the larger of two figures: 1.25 times the median of the latest nine runs of
+the same command in the repository, and the recent peak of its output base. One
+with no history at all asks for `memory_slot_mib`. History lives in
 `estimates.json` in the state directory.
 
 **Builds with nothing to rebuild skip the queue.** A queued managed `build` or
@@ -344,24 +315,22 @@ share. History lives in
 itself, with `--check_up_to_date` or `--check_tests_up_to_date`, whether it would
 execute anything, unless earlier work waits in the same workspace. The check
 runs with the caller's arguments in a fast-lane slot
-of the worker count in CPUs and 1536 MiB, outside the build capacity but within
-real memory headroom, and never under critical pressure. Only exit code 0 counts:
+of 1536 MiB, ahead of the build queue but within
+free memory, and never under critical pressure. Only exit code 0 counts:
 the call then starts at once in that slot and prints `bazelqueue: started ID at
-once: Bazel reports nothing to rebuild`. Tests Bazel never caches still run, at
-the slot's CPUs. Any other result, a busy server or a 30 second timeout keeps the
+once: Bazel reports nothing to rebuild`. Tests Bazel never caches still run. Any other result, a busy server or a 30 second timeout keeps the
 call at its queue position, already prepared. Bazel's check only trusts the
 workspace's own action cache: results available only in a remote or disk cache
-still wait for a reservation. [Measurements](docs/admission-measurements.md#fast-lane-measurement-5-november-2026).
+still wait their turn. [Measurements](docs/admission-measurements.md#fast-lane-measurement-5-november-2026).
 
 **Cheap targets skip the check too.** When the last two runs of exactly this
 invocation (same repository, command, targets and flags) each finished within 20
 seconds, the call runs in the fast-lane slot without asking Bazel first, whatever
-the answer would have been. It keeps the slot's small budget and is never killed
-for taking longer; the next run is no longer predicted cheap if it did. The fast
-lane stays open while only the CPU is overloaded, and a workspace's live Bazel
-server, already out of the free memory, does not count against the slot's
-headroom. It stays closed under memory pressure, swapping, low disk and while
-draining.
+the answer would have been. It is never killed
+for taking longer; the next run is no longer predicted cheap if it did. A
+workspace's live Bazel server, already out of the free memory, does not count
+against the slot. The fast lane stays closed under critical memory pressure, low
+disk and while draining.
 [Measurements](docs/admission-measurements.md#cheap-runs-behind-the-queue-6-december-2026).
 
 **Admission follows what the machine can really give.** Free memory is what macOS
@@ -373,59 +342,53 @@ That part stops counting when the volume macOS swaps to has less than
 [How it is judged](docs/admission-measurements.md#memory-macos-can-compress-1-january-2027).
 Bazel servers, Docker and other apps count because they occupy
 it. Each admission checks that figure after the safety margin and growth still
-promised to active reservations.
+promised to running builds. That is the only question for every build, large or small,
+and any number of them run at once while the answer is yes.
 
 | Signal | New builds and tests |
 |---|---|
 | Free disk below half of `disk_safety_mib` | Wait |
-| Free disk below `disk_safety_mib` | One smaller build, only with nothing else of the queue running |
-| A memory, swap or disk sensor without data | Wait |
-| macOS writes to swap, or swap grows, faster than `swap_thrashing_mib_per_min` over 60 seconds | One smaller build, only with nothing else of the queue running. A second one may start if its memory is free and swap is not growing, or once it has waited 10 minutes |
-| Critical pressure | One smaller build, only with nothing else of the queue running |
-| High CPU load | Half the capacity: one large build or two small ones, each with at least `worker_instances` CPUs |
+| Free disk below `disk_safety_mib` | One build, only with nothing else of the queue running |
+| A memory or disk sensor without data | Wait |
+| Critical memory pressure | One build, only with nothing else of the queue running |
 | Warning pressure | No effect beyond the free memory a build needs |
-| Old swap that no longer grows, swap-in alone, macOS moving swap between its files | No effect |
+| High CPU load, swap in use or growing | No effect |
 
 Up-to-date checks run only without any of these limits. Most of these signals come
 from outside the queue, so waiting for them can last hours: only a full disk or a
 blind sensor stops it completely. `status` reports macOS's pressure level in
 `pressure`; what holds the queue is in `resources.reason`.
 
-Reservations follow measurements too. A running job counts as the larger of its
-reservation and the memory macOS charges its Bazel server and every descendant
-(workers, compilers, tests): their physical footprint, which Activity Monitor
-shows as Memory. Unlike resident size, it keeps counting what the compressor or
-swap holds and leaves out file pages macOS can drop; on a swapping Mac a Bazel
-server measured 84 MiB resident against 905 MiB of footprint. Each output
-base remembers the peak of its latest three builds, and a new build there without
-memory history of its own reserves that peak plus a quarter, never less than
-1536 MiB within its share. Peaks measured as resident size by older versions are
-discarded. A live server
-needs only what it will still grow.
+**A build needs its usual peak to start, and never more than a slot.** One whose
+usual peak is above `memory_slot_mib` starts once that much is free and grows from
+there. What it really uses is out of the free memory the next build is judged by,
+so the queue closes by itself as builds grow. A build may still outgrow the Mac
+after it starts: then nothing else starts beside it.
 
-**A large build does not wait for its whole peak.** One whose usual peak is above
-`memory_slot_mib` reserves that peak while it is free, and otherwise starts with a slot of
-that size, which also bounds the memory Bazel plans its actions against. Only one large
-build at a time may start that way: several growing together is what would exhaust the
-machine. The next one waits for it without holding smaller builds. What the build really
-uses counts as it grows, and the swap, pressure and disk limits hold whatever comes after.
-[Measurements](docs/admission-measurements.md#memory-slots-1-january-2027). A build that does not fit waits for free memory instead of starting on a token
-reservation. With no build running and nothing holding admission, one build may
-start below that figure, so that large apps cannot stop the queue for good. Reduced
-admission costs speed: sixteen Clang compilations took 25 s with
-2 CPU / 2304 MiB against 16 s with 8 CPU / 9 GiB. [Method and admission research](docs/admission-measurements.md).
+Running builds are measured by their physical footprint, which Activity Monitor
+shows as Memory: their Bazel server and every descendant (workers, compilers,
+tests). Unlike resident size, it keeps counting what the compressor or
+swap holds and leaves out file pages macOS can drop; on a swapping Mac a Bazel
+server measured 84 MiB resident against 905 MiB of footprint. Growth still
+promised is what a running build asked for and does not use yet. A live server
+needs only what it will still grow. Peaks measured as resident size by older
+versions are discarded.
+
+A build that does not fit waits for free memory. With no build running, one may
+start below that figure, so that large apps cannot stop the queue for good.
+[Method and admission research](docs/admission-measurements.md).
 
 Recovery takes effect on the next safe sample. Existing grants remain unchanged.
 
 `bazelqueue status` and `status --json` show hourly utilization for the latest
-24 hours: observed time, time with a build running, reserved CPU and memory, and
+24 hours: observed time, time with a build running, reserved memory, and
 actual host CPU use. Parallel builds count once in busy time. Percentages use
 observed time; partial hours and restart/sampling gaps are not presented as full
 hours of idle time. Reserved capacity includes preparation and quarantine; host
 CPU includes other applications. Metrics begin with this version and survive
 coordinator restarts. A `Last 24 h` line sums those hours: queued time over all
 jobs, split by what held them (`queued 42.8 h: waiting for free memory 21.4 h
-(50%), reduced admission 21.0 h (49%), …`), and the measured builds that ended
+(50%), workspace is busy 21.0 h (49%), …`), and the measured builds that ended
 with their average reservation beside their average peak footprint. In
 `status --json` each hour has `waited_ms` by kind, `measured_runs`,
 `reserved_mib` and `peak_mib`.
@@ -471,13 +434,13 @@ checks free disk space.
 |---|---|
 | Distribution | macOS **Apple Silicon**, via Homebrew. |
 | Managed resource policy and native recovery | Validated on **Bazel 8.4.2 and 9.2.0**. |
-| Unsupported versions and complex overrides | Original arguments under exclusive compatibility admission. |
+| Unsupported versions and complex overrides | Original arguments, same admission. |
 | `bazel run --script_path` / `--norun` | Preserve native behavior. |
 | Process scope | Calls through the activated PATH or explicit `exec`, for the same user. |
 
 Absolute calls to unmanaged binaries and other users' processes bypass PATH
 interception. The queue stores metadata, **not full argv, environment,
-credentials or build output**. Existing project wrappers (`tools/bazel`) are preserved and do not make a call opaque: the preflight probe still has to confirm a supported server, otherwise the call falls back to exclusive admission. Managed
+credentials or build output**. Existing project wrappers (`tools/bazel`) are preserved and do not make a call opaque: the preflight probe still has to confirm a supported server, otherwise its arguments are left unchanged. Managed
 nested calls are rejected to avoid waiting behind their own parent.
 
 ## Tested against actual process failures

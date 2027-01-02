@@ -275,19 +275,19 @@ pub fn arguments(
         return args;
     }
     let jobs = numeric_limit(invocation, "--jobs", u64::from(config.jobs));
-    let memory = config.action_memory_mib().min(budget.memory_mib * 2 / 3);
+    let memory = config.action_memory_mib();
     let policy = format!(
         "flag_policies {{flag_name:'jobs' set_value {{flag_value:'{jobs}' behavior:FINAL_VALUE_IGNORE_OVERRIDES}}}} flag_policies {{flag_name:'local_resources' set_value {{flag_value:'cpu={cpu}' flag_value:'memory={memory}' behavior:APPEND}}}} flag_policies {{flag_name:'worker_max_instances' set_value {{flag_value:'={workers}' behavior:FINAL_VALUE_IGNORE_OVERRIDES}}}} flag_policies {{flag_name:'worker_max_multiplex_instances' set_value {{flag_value:'={workers}' behavior:FINAL_VALUE_IGNORE_OVERRIDES}}}} flag_policies {{flag_name:'local_test_jobs' commands:'test' set_value {{flag_value:'{tests}' behavior:FINAL_VALUE_IGNORE_OVERRIDES}}}}",
         cpu = budget.cpu,
         workers = numeric_limit(
             invocation,
             "--worker_max_instances",
-            u64::from(config.worker_instances.min(budget.cpu))
+            u64::from(config.worker_instances)
         )
         .min(numeric_limit(
             invocation,
             "--worker_max_multiplex_instances",
-            u64::from(config.worker_instances.min(budget.cpu))
+            u64::from(config.worker_instances)
         )),
         tests = Some(numeric_limit(invocation, "--local_test_jobs", u64::MAX))
             .filter(|tests| *tests != u64::MAX)
@@ -776,6 +776,37 @@ mod tests {
         assert!(policy.contains("flag_value:'cpu=2'"));
     }
     #[test]
+    fn every_build_may_use_all_the_cpus_however_little_memory_it_started_with() {
+        let config = Config {
+            cpu_capacity: 9,
+            memory_capacity_mib: 11_264,
+            ..Config::default()
+        };
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(".bazelversion"), "9.2.0").unwrap();
+        let invocation = inspect(
+            ["test", "//:x"].map(OsString::from).to_vec(),
+            root.path(),
+            &config,
+        );
+        for budget in [
+            config.budget(true),
+            config.fast_budget(),
+            Budget {
+                memory_mib: 512,
+                ..config.budget(true)
+            },
+        ] {
+            let policy = arguments(&invocation, &budget, &config, None)[0]
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                policy.contains("flag_value:'cpu=9' flag_value:'memory=7509'"),
+                "{policy}"
+            );
+        }
+    }
+    #[test]
     fn local_tests_are_limited_by_reserved_resources() {
         let budget = Budget {
             cpu: 8,
@@ -843,6 +874,7 @@ mod tests {
             vec!["build", "--worker_max_instances=0", "//:x"],
             vec!["build", "--jobs=HOST_CPUS*.1", "//:x"],
             vec!["build", "-j1", "//:x"],
+            vec!["build", "--local_resources=cpu=2", "//:x"],
         ] {
             let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
             let classified = inspect(args.clone(), root.path(), &Config::default());

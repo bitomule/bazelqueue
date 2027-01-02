@@ -33,7 +33,7 @@ Raw machine-specific calibration is stored locally; published comparisons state
 their machine, workload and limitations.
 
 An opt-in compiler experiment is available in `tests/calibrate.py`. It compares
-one and two admitted builds across two isolated workspaces, using sixteen fresh
+one build and two at once across two isolated workspaces, using sixteen fresh
 Clang `-O2` compilations per profile with warm JVMs and native pressure telemetry.
 Pass `--binary`, `--bazel`, and an external `--output` JSON path. It does not
 modify the installed configuration. Treat its result as evidence for this CPU
@@ -61,14 +61,14 @@ gain from simultaneous invocations. The original local selection was 8 CPU token
 9 GiB reserved memory and one build, with parallel actions inside that build.
 Other workloads should be calibrated before increasing invocation concurrency.
 
-The warning/full versus reduced ABBA experiment, research and limitations are in
+Research, measurements and their limitations are in
 [Admission research and measurements](admission-measurements.md). New pure tests
-cover injected pressure, swap-out and swap growth, low disk, missing sensors, counter
-resets, pending memory growth, fair resource sharing and hourly utilization.
-Process E2E covers half-size admission under CPU overload, parallel builds under
-warning, one reduced build under swap growth and critical pressure, the hold for low
-disk, and recovery while grants remain fixed. The native parallel-action
-contract uses all seven configured CPU tokens, including the uneven remainder.
+cover injected pressure, low disk, missing sensors, counter resets, pending memory
+growth and hourly utilization. Process E2E covers builds starting side by side on a
+loaded Mac that swaps while their memory is free, a build waiting when it is not,
+nothing starting beside another at critical pressure or low disk, and grants that
+stay fixed. The native parallel contract checks that two builds at once may each use
+every configured CPU.
 
 The admission change was validated with 67 unit tests, 29 process E2E tests,
 17 installation transaction tests and 3 PTY tests, plus nine native contracts

@@ -49,8 +49,7 @@ pub struct Budget {
     pub cpu: u32,
     pub memory_mib: u64,
     pub exclusive: bool,
-    /// What earlier runs of the same invocation measured; such a request shares
-    /// the machine by CPU and memory instead of taking a whole `max_builds` slot.
+    /// What earlier runs of the same invocation measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate: Option<Estimate>,
 }
@@ -130,9 +129,6 @@ pub struct Request {
     pub predicted_cheap: bool,
     #[serde(default)]
     pub priority: Priority,
-    /// A generous guess at how long this invocation runs, from its own latest runs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub predicted_wall_ms: Option<u64>,
 }
 
 /// How a request is admitted. Only metered requests consume build capacity; the
@@ -283,13 +279,9 @@ pub enum WaitKind {
     Draining,
     Maintenance,
     MemoryHeld,
-    ReducedAdmission,
-    CpuOverload,
     WorkspaceBusy,
     WaitingForMemory,
-    DoesNotFit,
     Reserved,
-    LargeBuild,
     Disk,
     /// Also what a wait recorded by another version, of a kind unknown here, reads as.
     #[serde(other)]
@@ -316,14 +308,10 @@ impl WaitKind {
             Self::Draining => "queue draining",
             Self::Maintenance => "maintenance",
             Self::MemoryHeld => "memory held",
-            Self::ReducedAdmission => "reduced admission",
-            Self::CpuOverload => "CPU overload",
             Self::WorkspaceBusy => "workspace busy",
             Self::WaitingForMemory => "waiting for free memory",
-            Self::Capacity => "reserved capacity",
-            Self::DoesNotFit => "does not fit",
+            Self::Capacity => "its turn",
             Self::Reserved => "reserved",
-            Self::LargeBuild => "another large build",
             Self::Disk => "disk space",
         }
     }
@@ -343,7 +331,7 @@ fn is_zero(count: &u32) -> bool {
     *count == 0
 }
 
-/// A fast-lane request is checked once, in a slot outside the build capacity.
+/// A fast-lane request is checked once, in a slot ahead of the build queue.
 /// An up-to-date one keeps that slot to run; any other keeps its queue position.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -395,7 +383,7 @@ impl Job {
     pub fn metered(&self) -> bool {
         self.request.admission() == Admission::Metered
     }
-    /// Metered work in a fast-lane slot: its memory counts, its CPU is outside the build capacity.
+    /// Metered work in a fast-lane slot.
     pub fn holds_fast_capacity(&self) -> bool {
         self.holds_capacity() && matches!(self.fast, FastLane::Checking { .. } | FastLane::Admitted)
     }
@@ -428,8 +416,6 @@ pub struct Snapshot {
     pub executable: Option<std::path::PathBuf>,
     pub drained: bool,
     pub pressure: String,
-    #[serde(default)]
-    pub constrained: Option<Budget>,
     #[serde(default)]
     pub held: bool,
     pub cpu_capacity: u32,
@@ -549,21 +535,20 @@ mod tests {
         assert!(job.judge_wait(held(WaitKind::WaitingForMemory, 2), 1_000));
         assert!(!job.judge_wait(held(WaitKind::WaitingForMemory, 2), 4_000));
         assert!(job.judge_wait(held(WaitKind::WaitingForMemory, 1), 6_000));
-        assert!(job.judge_wait(held(WaitKind::ReducedAdmission, 1), 9_000));
+        assert!(job.judge_wait(held(WaitKind::MemoryHeld, 1), 9_000));
         assert!(job.judge_wait(None, 10_000));
         assert!(!job.judge_wait(None, 20_000));
         assert_eq!(
             job.waited_ms,
             [
                 (WaitKind::WaitingForMemory, 8_000),
-                (WaitKind::ReducedAdmission, 1_000)
+                (WaitKind::MemoryHeld, 1_000)
             ]
             .into()
         );
         let restored: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
         assert_eq!(restored.waited_ms, job.waited_ms);
         assert_eq!(job.started_at_ms, None);
-        assert_eq!(job.request.predicted_wall_ms, None);
     }
     #[test]
     fn waits_of_an_unknown_kind_from_another_version_keep_their_time() {

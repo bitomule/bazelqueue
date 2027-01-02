@@ -130,73 +130,45 @@ reason/process fields default when old records are read; receipt tuples and the
 existing terminal states remain compatible. A journal write failure prevents
 new admission rather than allowing work without a durable reservation.
 
-The scheduler reserves CPU tokens and invocation memory, including overhead.
-Action concurrency (`--jobs`, `-j` and `--local_test_jobs`) is independent of
-this reservation: one action can need multiple CPUs and its memory is not
-determined by its count. Direct numeric concurrency limits are preserved in
-Bazel's invocation policy, but do not cap the reservation. Local resource
-policies still come from the grant. This separation was introduced in #19 to
-allow cache work beyond the local CPU budget; it also avoids inferring a
-one-core or low-memory workload from `--jobs=1`.
-With no history, `max_builds = 1` retains serial admission of large managed
-calls. `max_builds = 2` permits a queued managed call to take remaining capacity;
-history provides smaller demands even with one large-build slot. Neither is a
-per-call resource override, and executing grants are never reduced to make room.
-A managed build or test with history reserves an estimate: the guardian samples
-the CPU time of its Bazel server's process tree (live members plus reaped
-children, so workers, actions and tests all count) before and after the client
-runs, keyed by repository, command and the arguments that change what gets built,
-and the peak physical footprint of that tree sampled while it runs. The estimate is
-1.25 times the median of the latest three runs, CPU and memory measured
-separately; for a test the first of them, which pays for the cold build, is left
-out. An estimate whose memory comes from the key's own runs is marked
-`measured_memory`, and the output base's LaneMemory floor no longer raises it.
-History keeps footprints under `footprint_mib`; resident-size samples of older
-versions are ignored. A run whose
-reservation the scheduler trimmed below its estimate records what it used, never
-the whole machine. A run without its own history takes the median of its repository and command. Estimated reservations are
-bounded by summed CPU and memory rather than `max_builds`. Large estimates share
-the remaining machine with other waiting lanes; a lone invocation can use the
-wide profile. CPU division assigns the remainder rather than losing a core.
+The scheduler asks one question of every metered request: whether the Mac has
+memory now for what it needs to start. `scheduler::size_queued` sets that need: the
+known peak, at most `Config::memory_slot`, which an unknown one also gets. There is
+no count of builds, no sum against a configured total and no rule by kind of build:
+opaque invocations, `mod tidy` and builds with unusual flags follow it too.
+CPU is not admitted. Each managed build gets `cpu_capacity` in
+`--local_resources=cpu=N` and macOS time-shares the processors, so no share
+outlives the builds it was divided among. Action concurrency (`--jobs`, `-j` and
+`--local_test_jobs`) is separate; stricter direct numeric limits are preserved in
+Bazel's invocation policy and do not change what a build needs to start.
+Executing grants never change.
+
+The guardian samples the peak physical footprint of the Bazel server's process tree
+while the client runs, keyed by repository, command and the arguments that change
+what gets built. The estimate is 1.25 times the median of the latest three runs; for
+a test the first of them, which pays for the cold build, is left out. An estimate
+from the key's own runs is marked `measured_memory`, and the output base's LaneMemory
+peak does not raise it. A run without its own history takes the larger of the median of its
+repository and command and that peak, never below the fast-lane budget. History keeps
+footprints under `footprint_mib`; resident-size samples of older versions are
+ignored, and `cores` is written empty for guardians of those versions.
 Admission goes by priority (`Request::priority`: high, normal, low) and then first
 come first served among available lanes, and a job that does
-not fit does not stop the ones behind it. The first such job gets a reservation,
-as EASY backfilling gives the head of the queue: `Reservation` finds the moment
-enough running work is expected to end for it (its shadow time) and what will
-still run then. A later job that fits now starts if it still fits beside the
-reserved one at that moment, or if `Request::predicted_wall_ms` (twice the
-longest of its latest runs) ends before it. Neither delays the reserved job and
-neither counts against it. A later job without a prediction may still pass it
-four times, counted in `Job::passed`; then it waits as "held for ID".
-A running job that was already running when the reserved job arrived is expected
-to run at least as long again as it has so far (process lifetimes have that
-heavy tail); one that started later keeps its prediction and, once past it, is
-expected to end now. So only the work that was there first can push the shadow
-time back, and the reserved job starts after that work and the finite set of
-jobs admitted before it, however many small jobs keep arriving. A mistaken
-prediction delays it by the overrun and never stops the queue. Time comes from
-`Capacity::now_ms`; `Job::started_at_ms` is stamped at each grant. Measurements
-and sources are in [admission measurements](admission-measurements.md#whole-machine-job-held-the-queue-15-december-2026).
+not fit does not stop the ones behind it. Later jobs may pass it four times,
+counted in `Job::passed`; then they wait as "held for ID", so the memory that
+running builds free accumulates for it.
 A job whose workspace is busy neither blocks nor counts. `waiting_order` is the one place that orders the queue. Priority only reorders it:
 it never raises a pressure limit, cuts a running job or changes a reservation, and
 there is no aging, so `low` can wait while higher work keeps arriving. Old guardians
 and stored jobs have no priority and read as `normal`.
-Reservations stay immutable while executing. Profiles can broaden only before
-execution; lowering settings drains active work. Monitor reports one typed
-`Limit`; the display reason derives from it and no decision reads text. A limit
-that waiting cannot clear must not stop the queue. CPU overload admits new work
-while the reservations stay below half the capacity, each with at least
-`worker_instances` CPUs. Swapping and critical pressure admit one managed build
-with the reduced budget, only with no metered job holding capacity, and opaque work
-waits. Other apps can keep macOS swapping for hours, so under swapping alone a managed
-build may start beside one other build, with the reduced budget and only if measured free
-memory covers it. While swap occupancy grows faster than the threshold, that build first
-waits up to ten minutes; critical pressure ranks above swapping and keeps
-builds serial. Free disk below `disk_safety_mib` does the same, because swap that macOS keeps
-for hours can hold it there. Free disk below half of it and any memory, swap or disk
-sensor without data hold new metered admission, and rank above the others;
-`resources::disk_limit` is the one place that turns free disk into a limit. Warning alone is no limit. The next safe
-sample restores normal admission.
+Monitor reports one typed `Limit`; the display reason derives from it and no
+decision reads text. A limit that waiting cannot clear must not stop the queue.
+Critical pressure and free disk below `disk_safety_mib` start a build only with no
+metered job holding capacity (`Pressure::Alone`), because other apps, or swap that
+macOS keeps for hours, can hold them there. Free disk below half of it and a memory
+or disk sensor without data hold new metered admission (`Pressure::Held`), and rank
+above the others; `resources::disk_limit` is the one place that turns free disk into
+a limit. Warning pressure, CPU load and swap are no limits. The next safe sample
+restores normal admission.
 
 Native samples arrive each second: macOS pressure from sysctl, memory and swap
 counters from host_statistics64, swap occupancy from vm.swapusage, and CPU gauges.
@@ -221,49 +193,36 @@ with its own LaneMemory peak, and idle servers leave by Bazel's `max_idle_secs`.
 `each_worktree_output_base_is_its_own_lane` and the unit test
 `disk_is_measured_on_the_output_base_of_every_job_still_in_play` pin both behaviours.
 
-Swapping means swap-out or occupancy growth above swap_thrashing_mib_per_min across
-a 60-second window, so pauses between bursts are not recovery and a burst
-right after start is not a sustained rate. Swap-out leaves out the pages macOS moves
-between swap files to delete one (`vm.compressor_swapper_reclaim_swapins`). Swap-in alone and
-old occupancy with no growth are not limits. Recovery needs both rates; a reset
-counter, a missing reading or a non-increasing timestamp produces no rate and
-leaves a known swapping state in place. Until the first rates exist, and five
-seconds after the last ones, admission holds. Missing memory can reuse the last
-reading for five seconds, then holds admission. CPU load above four per logical
-core holds new admission until below three, without changing active reservations.
+Swap rates are shown, not acted on: a shortage shows in the headroom before macOS
+swaps, and swap keeps growing after it has made room
+([readings](admission-measurements.md#admission-by-the-memory-the-mac-has-now-2-january-2027)). Swap-out leaves out the pages macOS moves between swap files to delete one
+(`vm.compressor_swapper_reclaim_swapins`). Missing memory can reuse the last
+reading for five seconds, then holds admission.
 
 The free-memory margin is max(memory_safety_mib, 5% RAM), initially 1024 MiB.
 Fresh admission headroom subtracts growth promised to active work:
 sum(max(reserved MiB - observed resident MiB, 0)). It then deducts every new grant.
 This avoids both counting resident memory twice and giving multiple starts the
-same still-free memory. The configured global budget remains an independent cap,
-including the memory of live run targets, and sums each active job as the larger
-of its reservation and its measured tree. Reservations themselves stay immutable.
+same still-free memory.
 
 Resident memory covers the job's child and Bazel server with their descendants,
 each counted by its physical footprint (`ri_phys_footprint` from
 `proc_pid_rusage`): dirty memory including compressed and swapped pages, without
-clean file mappings. Resident size undercounted a swapping server tenfold; the
+clean file mappings. When the recorded server is gone, `platform::current_server` takes
+the one its output base names in `server/server.pid.txt`. Resident size undercounted a swapping server tenfold; the
 e2e test `run_footprint_counts_charged_memory_of_server_descendants_not_mapped_files`
 pins it with a 512 MiB file mapping in the server and 128 MiB written by a
 grandchild. LaneMemory keeps the peak of the latest three builds per output base in the
 settings table (`footprint_peaks_mib`), and fast-lane runs do not count. A queued
-build without its own measured memory estimate is raised to that peak plus a quarter, at least the fast-lane budget within its
-max_builds share, and at most a memory slot: the peak may belong to a far larger build of
-the same output base. `scheduler::size_large` gives a build whose own measured need exceeds
-the slot that whole need while it is free and the slot otherwise, and `Rules::large_beside`
-keeps a second one waiting, as `large_build`, without counting it as passed over. A start takes from
+build without its own measured memory estimate counts that peak plus a quarter, at
+least the fast-lane budget and at most a memory slot. A start takes from
 headroom only what its live server has not already taken. A build that does not
 fit real headroom waits. Only with no metered job holding
 capacity and admission not held may the first queued build exceed headroom: free
-memory is cautious, since macOS can still compress, and the swap signal stops
+memory is cautious, since macOS can still compress, and what it takes stops
 anything after it. Sampling and process-tree inspection stay outside the deterministic
 scheduler; tests inject resources, residency and time.
 When availability is reused, its original residency snapshot is reused too.
-Unused small-job shares are redistributed to larger waiting jobs before grants.
-Opaque invocations own the CPU lane exclusively and account for the lesser of
-real headroom and the configured memory remaining after run targets; their argv
-is unchanged, so this accounting estimate does not impose a native memory quota.
 
 Hourly utilization is persisted under the existing settings table, with no job
 format or schema-version change. It integrates state transitions and splits
@@ -283,21 +242,20 @@ changes or the job leaves the queue.
 
 Native info discovers actual output-base lanes before execution. Busy native
 servers yield preparation capacity rather than monopolizing the queue. Opaque
-invocations retain arguments with exclusive admission. Read-only and utility
+invocations retain their arguments. Read-only and utility
 commands (info, query, cquery, aquery, help, version, canonicalize-flags,
 analyze-profile, dump, license) are unmetered and admitted at once; Bazel's own
 server lock still orders them within one output base. The `mod` query types
 (graph, deps, path, all_paths, explain, show_repo, show_extension,
 dump_repo_mapping) are admitted the same way and show up as `mod graph` and so
 on. `mod tidy`, which rewrites MODULE.bazel, and any `mod` call without a known
-query type keep exclusive admission
+query type queue like a build
 ([measurement](admission-measurements.md#bazel-mod-queries-without-a-reservation-26-december-2026)). clean and shutdown are
 unmetered maintenance: they wait only for their own workspace and output base.
 A queued managed build or test may be checked once in a fast-lane slot before
-its turn: at most `fast_lane_slots` at a time, each reserving the worker count in
-CPUs (so Bazel's persistent worker pool keeps its size) and 1536 MiB of real
-headroom, outside the build capacity. A slot is never granted while admission is
-held (memory pressure, swapping or low disk), draining, while the workspace's lane is busy
+its turn: at most `fast_lane_slots` at a time, each taking 1536 MiB of real
+headroom, ahead of the build queue. A slot is never granted while admission is
+limited (critical pressure, low disk or a blind sensor), draining, while the workspace's lane is busy
 or earlier work waits in it, or before a build or test of that workspace has
 finished successfully. The coordinator sends the slot's budget with the check. In the
 slot the guardian runs the hooks and the info probe, then the caller's invocation
@@ -307,16 +265,14 @@ admission is not held or draining: the request moves straight to starting in its
 and does not record an estimate. Anything else returns it, prepared and with its own budget, to its
 original queue position; a busy server returns it unprepared. Fast-lane state is
 an optional job field, so older journals and coordinators keep the ordinary path.
-CPU overload alone keeps the lane open: a check or a cached run is bounded by the
-slot's few CPUs, whereas overload halves only new builds. The slot's fresh memory is
+The slot's fresh memory is
 its budget minus the live Bazel server of the workspace's last build, measured with
 the other resident memory and already out of free memory; an unmeasured server
 counts nothing. `estimates.json` also keeps the wall time of the last three runs of
 each exact key, written for every run including those in the fast lane. When the
 last two finished within 20 seconds the request is `predicted_cheap`: the guardian
 answers the check as up to date without running it, so the run starts in its slot at once.
-A prediction that proves wrong costs nothing beyond the slot's budget, and its wall
-time ends the prediction.
+The wall time of a prediction that proves wrong ends it.
 Preflight hooks run inside the request's own reservation, one invocation at a
 time under a host-wide hook lock. Existing project wrappers
 are preserved; managed nested requests are rejected instead of deadlocking behind

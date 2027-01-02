@@ -512,19 +512,8 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
         workspace: workspace.to_string_lossy().into_owned(),
         fast_lane: !generic && config.fast_lane_slots > 0 && bazel::checkable(&invocation),
         predicted_cheap: false,
-        predicted_wall_ms: None,
     };
     request.predicted_cheap = request.fast_lane && history.predicts_cheap();
-    request.predicted_wall_ms = history.predicted_wall_ms();
-    if generic {
-        #[cfg(feature = "test-fixtures")]
-        if backend
-            .file_name()
-            .is_some_and(|name| name == "fixture-backend")
-        {
-            request.budget = config.budget(config.max_builds > 1);
-        }
-    }
     let mut frontend = UnixStream::from_std(platform::control_socket()?)?;
     let mut eof = [0_u8; 1];
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -552,7 +541,6 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
         lane: None,
     };
     let mut notices = Notices::new(&id, ledger.report);
-    let requested_cpu;
     let mut stream = registration(&paths, &request).await?;
     let mut server = None;
     let mut hooks_ran = false;
@@ -667,7 +655,6 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
                 .await?;
             }
             Event::Grant { budget } => {
-                requested_cpu = request.budget.cpu;
                 request.budget = budget;
                 ledger.granted = Some(Instant::now());
                 break;
@@ -731,10 +718,7 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
     let measured = server
         .as_ref()
         .filter(|_| !generic && invocation.managed)
-        .and_then(|server| {
-            platform::tree_cpu_seconds(&server.identity)
-                .map(|cpu| (server.identity.clone(), cpu, Instant::now()))
-        });
+        .map(|server| (server.clone(), Instant::now()));
     let (mut child, mut permit, child_identity) =
         owned_executor(&backend, backend_args, false, Some(&id)).await?;
     let progress = (!generic).then(|| Progress {
@@ -767,7 +751,7 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
         tokio::select! {
             result=child.wait()=>break result?,
             _=memory_samples.tick(),if measured.is_some()=>{
-                if let Some((server,..))=&measured {peak_memory_mib=peak_memory_mib.max(platform::process_memory(std::slice::from_ref(server)));}
+                if let Some((server,_))=&measured {peak_memory_mib=peak_memory_mib.max(platform::process_memory(&[platform::current_server(server)]));}
             },
             _=child_changes.recv()=>{if platform::stopped(child_identity.pid)&& let Some(terminal)=&terminal {terminal.suspend_caller();}},
             _=continuation.recv()=>{if let Some(terminal)=&terminal {if terminal.caller_foreground() {terminal.foreground(child_identity.pid);}let _=platform::signal_group(child_identity.pid,libc::SIGCONT);}},
@@ -798,24 +782,14 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
     if !cancelled
         && !ledger.fast_lane
         && status.signal().is_none()
-        && let Some((server, before, started)) = &measured
-        && let Some(after) = platform::tree_cpu_seconds(server)
+        && peak_memory_mib > 0
+        && let Err(error) = estimate::record(&paths.root, &estimate_key, peak_memory_mib)
     {
-        let cores = estimate::observe(
-            after - before,
-            started.elapsed().as_secs_f64(),
-            requested_cpu,
-            request.budget.cpu,
-            &config,
-        );
-        let memory_mib = (peak_memory_mib > 0).then_some(peak_memory_mib);
-        if let Err(error) = estimate::record(&paths.root, &estimate_key, cores, memory_mib) {
-            report!("bazelqueue: estimate not saved: {error:#}");
-        }
+        report!("bazelqueue: estimate not saved: {error:#}");
     }
     if !cancelled
         && status.signal().is_none()
-        && let Some((_, _, started)) = &measured
+        && let Some((_, started)) = &measured
         && let Err(error) =
             estimate::record_wall(&paths.root, &estimate_key, started.elapsed().as_secs_f64())
     {
@@ -1394,7 +1368,6 @@ mod tests {
             cpu_capacity: 8,
             memory_capacity_mib: 8192,
             action_memory_mib: Some(2048),
-            max_builds: 2,
             hooks: vec![Hook {
                 program: "/usr/bin/true".into(),
                 arguments: Vec::new(),
@@ -1402,7 +1375,7 @@ mod tests {
             ..Config::default()
         };
         for (args, cpu) in [
-            (vec!["test", "//:x"], 4),
+            (vec!["test", "//:x"], 8),
             (vec!["info", "execution_root"], 1),
             (vec!["clean", "--expunge"], 1),
         ] {

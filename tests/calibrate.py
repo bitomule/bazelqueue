@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="bqc-") as directory:
         run.mkdir()
         state = run / "state"
         state.mkdir()
-        (state / "config.toml").write_text(f'backend = {json.dumps(str(args.bazel.resolve()))}\ncpu_capacity = {cpu}\nmemory_capacity_mib = 9216\nmax_builds = {parallel}\njobs = {cpu}\naction_memory_mib = 6144\nworker_instances = 2\n')
+        (state / "config.toml").write_text(f'backend = {json.dumps(str(args.bazel.resolve()))}\ncpu_capacity = {cpu}\nmemory_capacity_mib = 9216\nmemory_slot_mib = {9216 if parallel == 1 else 1536}\njobs = {cpu}\naction_memory_mib = 6144\nworker_instances = 2\n')
         shim = run / "bazelisk"
         shim.symlink_to(args.binary.resolve())
         env = {**os.environ, "HOME": str(run), "BAZELQUEUE_HOME": str(state), "BAZELQUEUE_PROGRESS": "quiet"}
@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix="bqc-") as directory:
                     raise RuntimeError("compiler experiment failed: " + "\n".join((run / f"{label}.log").read_text() for label in ["one", "two"]))
             elapsed = time.monotonic() - start
             pressure_after = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True).strip()
-            result = {"cpu_capacity": cpu, "max_builds": parallel, "memory_capacity_mib": 9216, "cold_compilations": 16, "functions_per_translation_unit": 1800, "makespan_seconds": round(elapsed, 3), "pressure_before": pressure_before, "pressure_after": pressure_after}
+            result = {"cpu_capacity": cpu, "parallel_builds": parallel, "memory_capacity_mib": 9216, "cold_compilations": 16, "functions_per_translation_unit": 1800, "makespan_seconds": round(elapsed, 3), "pressure_before": pressure_before, "pressure_after": pressure_after}
             results.append(result)
             print(json.dumps(result), flush=True)
         finally:

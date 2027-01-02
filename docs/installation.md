@@ -44,12 +44,10 @@ A hook may, for example, choose where a checkout's Bazel output base lives; see 
 Original scripts and symlink targets are backed up privately; caches and credentials are
 not moved into this repository.
 
-New configurations target two large invocations, leave one logical CPU free and
-keep a memory margin of at least 1024 MiB / 5%. Existing settings are preserved:
-an older max_builds=1 remains an explicit serial preference for large jobs until
-changed. CPU and memory capacity are global; a concurrently admitted
-job receives a share rather than independently claiming the whole host. Opaque
-requests remain exclusive. A lone supported job can use the wider profile.
+New configurations leave one logical CPU free and keep a memory margin of at least
+1024 MiB / 5%. Existing settings are preserved, and those a version no longer has are
+named by `doctor` and change nothing. Builds start while the Mac has free memory for
+them; there is no limit to how many.
 
 For recovery, inspect bazelqueue status --json and doctor. Supported quarantined
 servers are checked automatically. If native process identity cannot be verified,

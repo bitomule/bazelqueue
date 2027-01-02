@@ -9,6 +9,8 @@ pub struct Hour {
     pub start_unix_ms: u64,
     pub observed_ms: u64,
     pub busy_ms: u64,
+    /// Unused: 0.1.24 and older cannot read the record without it.
+    #[serde(default)]
     pub reserved_cpu_percent_ms: f64,
     pub reserved_memory_percent_ms: f64,
     pub host_cpu_percent_ms: f64,
@@ -34,7 +36,6 @@ pub struct Observation {
     pub monotonic_ms: u64,
     pub unix_ms: u64,
     pub busy: bool,
-    pub reserved_cpu_percent: f64,
     pub reserved_memory_percent: f64,
     pub host_cpu_percent: Option<f64>,
     /// Queued jobs by what holds them.
@@ -130,7 +131,6 @@ impl Utilization {
                         *hour.waited_ms.entry(*kind).or_default() += u64::from(*jobs) * duration;
                     }
                     hour.busy_ms += if previous.busy { duration } else { 0 };
-                    hour.reserved_cpu_percent_ms += previous.reserved_cpu_percent * duration as f64;
                     hour.reserved_memory_percent_ms +=
                         previous.reserved_memory_percent * duration as f64;
                     if let Some(cpu) = previous.host_cpu_percent.filter(|cpu| cpu.is_finite()) {
@@ -191,7 +191,6 @@ mod tests {
             monotonic_ms: time,
             unix_ms: time,
             busy,
-            reserved_cpu_percent: reserved,
             reserved_memory_percent: reserved,
             host_cpu_percent: Some(80.0),
             waiting: BTreeMap::new(),
@@ -203,7 +202,7 @@ mod tests {
         let held = |time, memory, reduced| Observation {
             waiting: [
                 (WaitKind::WaitingForMemory, memory),
-                (WaitKind::ReducedAdmission, reduced),
+                (WaitKind::MemoryHeld, reduced),
             ]
             .into(),
             ..observation(time, true, 50.0)
@@ -215,7 +214,7 @@ mod tests {
         usage.record_run(3_603_000, 2048, 900);
         let day = Day::of(&usage.hours);
         assert_eq!(day.waited_ms[&WaitKind::WaitingForMemory], 2 * 3000 + 2000);
-        assert_eq!(day.waited_ms[&WaitKind::ReducedAdmission], 2000);
+        assert_eq!(day.waited_ms[&WaitKind::MemoryHeld], 2000);
         assert_eq!(usage.hours[0].waited_ms[&WaitKind::WaitingForMemory], 4000);
         assert_eq!(
             (day.measured_runs, day.reserved_mib, day.peak_mib),
@@ -223,7 +222,7 @@ mod tests {
         );
         assert_eq!(
             day.describe().unwrap(),
-            "Last 24 h | queued 0.0 h: waiting for free memory 0.0 h (80%), reduced admission 0.0 h (20%) | 2 measured builds reserved 3072 MiB and peaked at 1000 MiB on average"
+            "Last 24 h | queued 0.0 h: waiting for free memory 0.0 h (80%), memory held 0.0 h (20%) | 2 measured builds reserved 3072 MiB and peaked at 1000 MiB on average"
         );
         assert_eq!(Day::default().describe(), None);
         let restored: Utilization =
@@ -240,7 +239,7 @@ mod tests {
         assert_eq!(usage.hours[0].busy_ms, 1000);
         let hour = &usage.hours[1];
         assert_eq!((hour.observed_ms, hour.busy_ms), (3000, 2000));
-        assert_eq!(hour.reserved_cpu_percent_ms, 150_000.0);
+        assert_eq!(hour.reserved_memory_percent_ms, 150_000.0);
         assert_eq!(hour.host_cpu_percent_ms, 240_000.0);
     }
     #[test]

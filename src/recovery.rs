@@ -150,7 +150,6 @@ pub fn current(observed: &Job, job: &Job, connection: Option<u64>, now: Option<u
 mod tests {
     use super::*;
     use crate::{
-        config::Config,
         protocol::NativeServer,
         scheduler::{self, Capacity, Pressure},
     };
@@ -187,39 +186,30 @@ mod tests {
     }
 
     #[test]
-    fn recovered_quarantine_releases_tokens_memory_slot_and_lane_before_admission() {
-        let config = Config {
-            cpu_capacity: 8,
-            memory_capacity_mib: 9216,
-            max_builds: 1,
-            ..Config::default()
-        };
+    fn recovered_quarantine_releases_memory_and_lane_before_admission() {
         for native in [NativeState::Gone, NativeState::Idle] {
-            for pressure in [Pressure::Normal, Pressure::Constrained] {
+            for pressure in [Pressure::Normal, Pressure::Alone] {
                 let mut jobs = vec![job(1, "quarantined"), job(2, "queued"), job(3, "queued")];
                 jobs[2].request.lane = "other".into();
                 jobs[2].request.workspace = "other".into();
                 let capacity = Capacity {
                     pressure,
                     drained: false,
-                    run_memory_mib: 0,
-                    new_memory_mib: 9216,
+                    new_memory_mib: 2303,
                     resident_mib: Default::default(),
                     reason: None,
-                    now_ms: 0,
                     limit: None,
-                    swap_growing: false,
                 };
-                assert!(scheduler::eligible(&jobs, &config, &capacity).is_empty());
+                assert!(scheduler::eligible(&jobs, &capacity).is_empty());
                 let Decision::Finish(reason) = decide(&jobs[0], observation(native)) else {
                     panic!("orphan not recovered")
                 };
                 finish(&mut jobs[0], reason);
                 assert_eq!(jobs[0].code, Some(125));
                 assert!(!jobs[0].holds_build_capacity());
-                assert_eq!(scheduler::eligible(&jobs, &config, &capacity), vec![2]);
+                assert_eq!(scheduler::eligible(&jobs, &capacity), vec![2]);
                 jobs[1].state = "finished".into();
-                assert_eq!(scheduler::eligible(&jobs, &config, &capacity), vec![3]);
+                assert_eq!(scheduler::eligible(&jobs, &capacity), vec![3]);
             }
         }
     }
