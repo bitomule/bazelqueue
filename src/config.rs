@@ -24,10 +24,6 @@ pub struct Config {
     /// Bazel's local action memory; unset, it follows `memory_capacity_mib`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_memory_mib: Option<u64>,
-    /// Most memory that has to be free for a build to start, however large it usually
-    /// grows; unset or 0, a quarter of `memory_capacity_mib`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory_slot_mib: Option<u64>,
     pub worker_instances: u32,
     pub managed: bool,
     pub memory_safety_mib: u64,
@@ -67,7 +63,6 @@ impl Default for Config {
             memory_capacity_mib: budget,
             jobs: 64,
             action_memory_mib: None,
-            memory_slot_mib: None,
             worker_instances: 2,
             managed: true,
             memory_safety_mib: 1024,
@@ -117,13 +112,10 @@ impl Config {
         self.action_memory_mib
             .unwrap_or_else(|| derived_action_memory(self.memory_capacity_mib))
     }
-    /// Never below what a Bazel server alone needs.
-    pub fn memory_slot(&self) -> u64 {
-        self.memory_slot_mib
-            .filter(|slot| *slot > 0)
-            .unwrap_or(self.memory_capacity_mib / 4)
-            .max(SERVER_MEMORY_MIB)
-            .min(self.memory_capacity_mib)
+    /// The memory of a Bazel server, which every build takes before anything else. What it
+    /// grows to is not asked for: the builds after it wait to see it.
+    pub fn start_memory_mib(&self) -> u64 {
+        SERVER_MEMORY_MIB.min(self.memory_capacity_mib)
     }
     fn action_memory_problem(&self) -> Option<String> {
         let action = self.action_memory_mib?;
@@ -165,12 +157,11 @@ impl Config {
     pub fn stall_window_ms(&self) -> u64 {
         u64::from(self.stall_minutes) * 60_000
     }
-    /// Every build may use all the CPUs: macOS divides them among the builds that run,
-    /// again each instant, which a share fixed at the start cannot do.
+    /// The CPUs are the most a build may get; it starts with what the others leave then.
     pub fn budget(&self, managed: bool) -> Budget {
         Budget {
             cpu: self.cpu_capacity,
-            memory_mib: self.memory_slot(),
+            memory_mib: self.start_memory_mib(),
             exclusive: !managed,
             estimate: None,
         }
@@ -191,7 +182,7 @@ impl Config {
     pub fn fast_budget(&self) -> Budget {
         Budget {
             cpu: self.cpu_capacity,
-            memory_mib: SERVER_MEMORY_MIB.min(self.memory_capacity_mib),
+            memory_mib: self.start_memory_mib(),
             exclusive: false,
             estimate: None,
         }
@@ -266,30 +257,24 @@ pub fn workspace(cwd: &Path) -> PathBuf {
 mod tests {
     use super::*;
     #[test]
-    fn a_slot_of_zero_or_unset_is_a_quarter_and_never_less_than_a_server() {
-        let slot = |memory_capacity_mib, memory_slot_mib| {
+    fn a_build_asks_for_its_server_to_start_whatever_the_capacity() {
+        let start = |memory_capacity_mib| {
             Config {
                 memory_capacity_mib,
-                memory_slot_mib,
                 ..Config::default()
             }
-            .memory_slot()
+            .start_memory_mib()
         };
-        assert_eq!(slot(11_264, None), 2816);
-        assert_eq!(slot(11_264, Some(0)), 2816);
-        assert_eq!(slot(11_264, Some(4000)), 4000);
-        assert_eq!(slot(11_264, Some(100)), 1536);
-        assert_eq!(slot(4096, None), 1536);
-        assert_eq!(slot(1024, None), 1024);
+        assert_eq!((start(11_264), start(1024)), (1536, 1024));
     }
     #[test]
     fn a_configuration_of_an_older_version_loads_and_names_what_it_ignores() {
-        let text = "cpu_capacity = 7\nmemory_capacity_mib = 9216\nmax_builds = 2\nconstrained_divisor = 4\nswap_thrashing_mib_per_min = 64\nlegacy = []\n";
+        let text = "cpu_capacity = 7\nmemory_capacity_mib = 9216\nmax_builds = 2\nmemory_slot_mib = 2048\nconstrained_divisor = 4\nswap_thrashing_mib_per_min = 64\nlegacy = []\n";
         let config = Config::parse(text, 9216, Path::new("config.toml")).unwrap();
         assert_eq!(config.cpu_capacity, 7);
         assert_eq!(
             config.unknown_settings().unwrap(),
-            "unknown settings ignored: constrained_divisor, legacy, max_builds, swap_thrashing_mib_per_min"
+            "unknown settings ignored: constrained_divisor, legacy, max_builds, memory_slot_mib, swap_thrashing_mib_per_min"
         );
         let saved = toml::to_string_pretty(&config).unwrap();
         let rewritten = Config::parse(&saved, 9216, Path::new("config.toml")).unwrap();

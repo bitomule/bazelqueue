@@ -211,6 +211,8 @@ pub fn replay(history: &[Run], scenario: Scenario) -> Outcome {
             let capacity = Capacity {
                 pressure: Pressure::Normal,
                 drained: false,
+                now_ms: millis(now),
+                settle_ms: scheduler::SETTLE_MS,
                 new_memory_mib: scenario.headroom_mib.saturating_sub(promised),
                 resident_mib: resident,
                 reason: None,

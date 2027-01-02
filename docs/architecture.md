@@ -130,14 +130,18 @@ reason/process fields default when old records are read; receipt tuples and the
 existing terminal states remain compatible. A journal write failure prevents
 new admission rather than allowing work without a durable reservation.
 
-The scheduler asks one question of every metered request: whether the Mac has
-memory now for what it needs to start. `scheduler::size_queued` sets that need: the
-known peak, at most `Config::memory_slot`, which an unknown one also gets. There is
-no count of builds, no sum against a configured total and no rule by kind of build:
-opaque invocations, `mod tidy` and builds with unusual flags follow it too.
-CPU is not admitted. Each managed build gets `cpu_capacity` in
-`--local_resources=cpu=N` and macOS time-shares the processors, so no share
-outlives the builds it was divided among. Action concurrency (`--jobs`, `-j` and
+The scheduler asks three questions of every metered request: whether the Mac copes
+with what runs (`Limit::Busy` and `Limit::Swapping`, from the load average and the swap
+traffic of the last minute), whether the last build to start has had `SETTLE_MS` to
+show what it takes (`Capacity::settling`), and whether the Mac has memory now for what it
+needs to start. `scheduler::size_queued` sets that need: `Config::start_memory_mib`, which
+is a Bazel server, or the known peak when it is lower. There is no count of builds, no sum
+against a configured total and no rule by kind of build: opaque invocations, `mod tidy` and
+builds with unusual flags follow them too. Preparing a request does not wait for the last
+build and does not hold the next one.
+Each managed build gets its CPUs in `--local_resources=cpu=N` when it is granted:
+`Monitor::cpu_share`, the part of `cpu_capacity` idle over the last half minute, and never
+under a quarter because it keeps them when the others end. Action concurrency (`--jobs`, `-j` and
 `--local_test_jobs`) is separate; stricter direct numeric limits are preserved in
 Bazel's invocation policy and do not change what a build needs to start.
 Executing grants never change.
@@ -163,11 +167,12 @@ and stored jobs have no priority and read as `normal`.
 Monitor reports one typed `Limit`; the display reason derives from it and no
 decision reads text. A limit that waiting cannot clear must not stop the queue.
 Critical pressure and free disk below `disk_safety_mib` start a build only with no
-metered job holding capacity (`Pressure::Alone`), because other apps, or swap that
+metered job holding capacity (`Pressure::Alone`); load and swap traffic do the same for
+builds and leave the fast lane open (`Pressure::Full`), because other apps, or swap that
 macOS keeps for hours, can hold them there. Free disk below half of it and a memory
 or disk sensor without data hold new metered admission (`Pressure::Held`), and rank
 above the others; `resources::disk_limit` is the one place that turns free disk into
-a limit. Warning pressure, CPU load and swap are no limits. The next safe sample
+a limit. Warning pressure and swap in use are no limits. The next safe sample
 restores normal admission.
 
 Native samples arrive each second: macOS pressure from sysctl, memory and swap
@@ -216,7 +221,7 @@ cancel does, waits until no Bazel server of the workspace runs a command, emptie
 caller's event files and answers `Message::Returned`. Only that answer moves the job from
 `running` to `queued` and releases its reservation; no time limit does. The job keeps its
 sequence and priority, and its budget now carries the footprint measured in the stopped run,
-which `scheduler::size_queued` does not cut to a slot. `SentBack::Done` keeps it from being
+which `scheduler::size_queued` does not cut to a Bazel server. `SentBack::Done` keeps it from being
 chosen again. An answer lost with its connection is sent again when the coordinator still reports the request as running,
 and a repeated one changes nothing. A cancel or a dead caller while Bazel stops ends the
 request as in any run; if the guardian dies, the job is quarantined like any other. The brake
@@ -241,7 +246,7 @@ pins it with a 512 MiB file mapping in the server and 128 MiB written by a
 grandchild. LaneMemory keeps the peak of the latest three builds per output base in the
 settings table (`footprint_peaks_mib`), and fast-lane runs do not count. A queued
 build without its own measured memory estimate counts that peak plus a quarter, at
-least the fast-lane budget and at most a memory slot. A start takes from
+least the fast-lane budget, and at most a Bazel server to start. A start takes from
 headroom only what its live server has not already taken. A build that does not
 fit real headroom waits. Only with no metered job holding
 capacity and admission not held may the first queued build exceed headroom: free

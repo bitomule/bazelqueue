@@ -1229,6 +1229,8 @@ pub async fn run(paths: Paths) -> Result<()> {
             let mut capacity = Capacity {
                 pressure: mode,
                 drained: store.drained()?,
+                now_ms,
+                settle_ms: scheduler::SETTLE_MS,
                 new_memory_mib: monitor
                     .headroom(&config)
                     .saturating_sub(crate::resources::promised_growth(&jobs, &resident)),
@@ -1285,6 +1287,9 @@ pub async fn run(paths: Paths) -> Result<()> {
                     .expect("scheduler returned an existing sequence");
                 job.judge_wait(None, now_ms);
                 job.started_at_ms = Some(now_ms);
+                if job.metered() {
+                    job.request.budget.cpu = monitor.cpu_share(&config);
+                }
                 job.state = if job.request.prepared {
                     "starting"
                 } else {
@@ -1546,7 +1551,7 @@ fn handle(
                     job.request.lane = lane;
                     job.request.prepared = true;
                     job.server = server;
-                    let admitting = monitor.mode() == Pressure::Normal && !store.drained()?;
+                    let admitting = monitor.mode().checks() && !store.drained()?;
                     match (&job.fast, up_to_date) {
                         (FastLane::Checking { .. }, Some(true)) if admitting => {
                             job.fast = FastLane::Admitted;

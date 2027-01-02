@@ -809,8 +809,8 @@ pub async fn doctor(paths: &Paths) -> Result<()> {
     println!("State: {}", paths.root.display());
     println!("Pressure sensor: {:?}", platform::pressure());
     println!(
-        "Memory free for a build to start: at most {} MiB",
-        config.memory_slot()
+        "Memory free for a build to start: {} MiB",
+        config.start_memory_mib()
     );
     if let Some(unknown) = config.unknown_settings() {
         println!("{unknown}");
