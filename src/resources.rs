@@ -196,6 +196,19 @@ impl Limit {
     }
 }
 
+/// An upgrade reads the status of the coordinator it replaces, whose limits may be others.
+fn known_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Limit>, D::Error> {
+    use serde::de::{IntoDeserializer, value::Error};
+    Ok(
+        Option::<String>::deserialize(deserializer)?.and_then(|name| {
+            let name: serde::de::value::StringDeserializer<Error> = name.into_deserializer();
+            Limit::deserialize(name).ok()
+        }),
+    )
+}
+
 /// Swap that macOS keeps for hours can hold the disk under the margin, so low disk only
 /// serialises the queue; it stops below half the margin, where one build could fill it.
 pub fn disk_limit(free_mib: Option<u64>, config: &Config) -> Option<Limit> {
@@ -214,7 +227,8 @@ pub struct Signals {
     pub swap_out_mib_per_min: Option<f64>,
     #[serde(default)]
     pub swap_growth_mib_per_min: Option<f64>,
-    #[serde(default)]
+    /// None as well for a limit that only another version knows; `reason` still tells it.
+    #[serde(default, deserialize_with = "known_limit")]
     pub limit: Option<Limit>,
     pub reason: Option<String>,
 }
@@ -441,6 +455,20 @@ mod tests {
             wait: None,
             waited_ms: Default::default(),
         }
+    }
+    #[test]
+    fn a_limit_that_only_another_version_knows_leaves_the_status_readable() {
+        let read = |limit: &str| -> Signals {
+            serde_json::from_str(&format!(
+                r#"{{"sample":{{}},"swap_in_mib_per_min":null,"swap_out_mib_per_min":null,"limit":{limit},"reason":"macOS is swapping"}}"#
+            ))
+            .unwrap()
+        };
+        let other = read(r#""swapping""#);
+        assert_eq!(other.limit, None);
+        assert_eq!(other.reason.as_deref(), Some("macOS is swapping"));
+        assert_eq!(read(r#""disk_low""#).limit, Some(Limit::DiskLow));
+        assert_eq!(read("null").limit, None);
     }
     #[test]
     fn a_fast_lane_request_is_measured_with_the_last_server_of_its_workspace() {
