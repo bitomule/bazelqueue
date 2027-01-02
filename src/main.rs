@@ -3,7 +3,9 @@ use bazelqueue::{
     config::{Config, Paths},
     coordinator, install, platform,
     protocol::Event,
-    runner, summary,
+    runner,
+    scheduler::Pressure,
+    summary,
 };
 use clap::{Parser, Subcommand};
 use std::{ffi::OsString, os::unix::process::ExitStatusExt, path::PathBuf};
@@ -260,20 +262,20 @@ fn show(event: Event, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string(&snapshot)?);
     } else {
         println!(
-            "Coordinator {} | bazelqueue {} | pressure {}{} | capacity {} CPU / {} MiB | {}",
+            "Coordinator {} | bazelqueue {} | pressure {}{} | {} CPU per build | {}",
             snapshot.daemon.pid,
             coordinator::describe_version(&snapshot),
             snapshot.pressure,
-            match (&snapshot.constrained, snapshot.held) {
-                (_, true) => " | holding new builds".to_owned(),
-                (Some(budget), false) => format!(
-                    " | constrained {} CPU / {} MiB",
-                    budget.cpu, budget.memory_mib
-                ),
-                (None, false) => String::new(),
+            if snapshot.held {
+                " | holding new builds"
+            } else if snapshot.resources.as_ref().is_some_and(|resources| {
+                resources.limit.map(|limit| limit.mode()) == Some(Pressure::Alone)
+            }) {
+                " | one build at a time"
+            } else {
+                ""
             },
             snapshot.cpu_capacity,
-            snapshot.memory_capacity_mib,
             if snapshot.drained {
                 "draining"
             } else {
@@ -325,11 +327,10 @@ fn show(event: Event, json: bool) -> Result<()> {
                 )
             };
             println!(
-                "{:02}:00 UTC | observed {:.1}s/3600s | busy {:.1}% | reserved CPU {:.1}% / memory {:.1}% | host CPU {}",
+                "{:02}:00 UTC | observed {:.1}s/3600s | busy {:.1}% | reserved memory {:.1}% | host CPU {}",
                 hour.start_unix_ms / 3_600_000 % 24,
                 observed / 1000.0,
                 hour.busy_ms as f64 * 100.0 / observed,
-                hour.reserved_cpu_percent_ms / observed,
                 hour.reserved_memory_percent_ms / observed,
                 cpu
             );

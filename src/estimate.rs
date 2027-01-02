@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Sizes a build or test from what earlier runs of the same invocation used, so a
-//! small test run reserves a few CPUs instead of the whole machine.
+//! Sizes a build or test from the memory earlier runs of the same invocation used, so a
+//! small one starts where a large one would not fit.
 use crate::{
     bazel::Invocation,
     config::Config,
@@ -18,16 +18,10 @@ use std::{
 const SAMPLES: usize = 3;
 const KEYS: usize = 512;
 const HEADROOM: f64 = 1.25;
-const MINIMUM_CPU: u32 = 2;
 const MINIMUM_MEMORY_MIB: u64 = 512;
-/// Bazel's own start-up burst makes a sub-second cached run look multi-core.
-const SHORTEST_WALL_SECONDS: f64 = 10.0;
-/// A run that kept most of its reservation busy may have been held back by it.
-const SATURATED: f64 = 0.75;
 /// A target whose latest runs all finished this fast is expected to stay cheap.
 const CHEAP_WALL_SECONDS: f64 = 20.0;
 const CHEAP_RUNS: usize = 2;
-const PREDICTION_MARGIN: f64 = 2.0;
 
 #[derive(Default, Serialize, Deserialize)]
 struct History {
@@ -36,6 +30,8 @@ struct History {
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
+    /// Unused: a guardian of 0.1.24 or older still running cannot read the file without it.
+    #[serde(default)]
     cores: Vec<f64>,
     /// Peak footprint of each run; resident-size samples of older versions are dropped.
     #[serde(default, rename = "footprint_mib")]
@@ -48,7 +44,6 @@ struct Entry {
 /// What earlier runs of an invocation used, oldest first.
 #[derive(Default, Debug, PartialEq)]
 pub struct Usage {
-    pub cores: Vec<f64>,
     pub memory_mib: Vec<u64>,
     /// Whether `memory_mib` holds this invocation's own runs, not its repository's.
     pub own_memory: bool,
@@ -57,13 +52,6 @@ pub struct Usage {
 }
 
 impl Usage {
-    pub fn cores(cores: &[f64]) -> Self {
-        Self {
-            cores: cores.to_vec(),
-            ..Self::default()
-        }
-    }
-
     pub fn walls(wall_seconds: &[f64]) -> Self {
         Self {
             wall_seconds: wall_seconds.to_vec(),
@@ -80,16 +68,6 @@ impl Usage {
                 .rev()
                 .take(CHEAP_RUNS)
                 .all(|wall| *wall <= CHEAP_WALL_SECONDS)
-    }
-
-    /// Twice the longest of the latest runs: in the measured history the next run
-    /// stayed within that in 86% of invocations, and within the longest alone in 60%.
-    pub fn predicted_wall_ms(&self) -> Option<u64> {
-        self.wall_seconds
-            .iter()
-            .copied()
-            .reduce(f64::max)
-            .map(|longest| (longest.max(0.0) * PREDICTION_MARGIN * 1000.0) as u64)
     }
 }
 
@@ -174,27 +152,6 @@ fn repository(workspace: &Path) -> String {
     workspace.to_string_lossy().into_owned()
 }
 
-/// Average cores a finished run kept busy, or the whole capacity when its own
-/// estimate was too small for it. A reservation the scheduler trimmed below the
-/// estimate says nothing about what the run needed.
-pub fn observe(
-    cpu_seconds: f64,
-    wall_seconds: f64,
-    requested_cpu: u32,
-    granted_cpu: u32,
-    config: &Config,
-) -> f64 {
-    let cores = cpu_seconds.max(0.0) / wall_seconds.max(SHORTEST_WALL_SECONDS);
-    let held_back_by_its_estimate = granted_cpu < config.cpu_capacity
-        && granted_cpu >= requested_cpu
-        && cores >= f64::from(granted_cpu) * SATURATED;
-    if held_back_by_its_estimate {
-        f64::from(config.cpu_capacity)
-    } else {
-        cores
-    }
-}
-
 fn keep_latest<T>(samples: &mut Vec<T>) {
     let excess = samples.len().saturating_sub(SAMPLES);
     samples.drain(..excess);
@@ -229,31 +186,17 @@ pub fn budget(config: &Config, invocation: &Invocation, usage: &Usage) -> Option
         return None;
     }
     let command = invocation.command.as_deref();
-    let typical = median(warm(command, &usage.cores))?;
-    let cpu = ((typical * HEADROOM).ceil() as u32)
-        .clamp(MINIMUM_CPU.min(config.cpu_capacity), config.cpu_capacity);
-    let measured = median(
-        warm(command, &usage.memory_mib)
-            .into_iter()
-            .map(|mib| mib as f64)
-            .collect(),
-    );
-    let memory_mib = match measured {
-        Some(measured) => ((measured * HEADROOM).ceil() as u64).clamp(
-            MINIMUM_MEMORY_MIB.min(config.memory_capacity_mib),
-            config.memory_capacity_mib,
-        ),
-        None => config.memory_capacity_mib * u64::from(cpu) / u64::from(config.cpu_capacity),
-    };
+    let peaks = warm(command, &usage.memory_mib);
+    let typical = median(peaks.into_iter().map(|mib| mib as f64).collect())?;
+    let memory_mib = ((typical * HEADROOM).ceil() as u64).max(MINIMUM_MEMORY_MIB);
     Some(Budget {
-        cpu,
-        memory_mib,
-        exclusive: false,
+        memory_mib: memory_mib.min(config.memory_slot()),
         estimate: Some(Estimate {
-            cpu,
+            cpu: config.cpu_capacity,
             memory_mib,
-            measured_memory: measured.is_some() && usage.own_memory,
+            measured_memory: usage.own_memory,
         }),
+        ..config.budget(true)
     })
 }
 
@@ -263,10 +206,9 @@ pub fn lookup(root: &Path, key: &str) -> Usage {
     let mut history = load(root);
     let mut wall_seconds = Vec::new();
     if let Some(entry) = history.entries.remove(key) {
-        if !entry.cores.is_empty() {
+        if !entry.memory_mib.is_empty() {
             return Usage {
-                cores: entry.cores,
-                own_memory: !entry.memory_mib.is_empty(),
+                own_memory: true,
                 memory_mib: entry.memory_mib,
                 wall_seconds: entry.wall_seconds,
             };
@@ -282,12 +224,6 @@ pub fn lookup(root: &Path, key: &str) -> Usage {
         .collect();
     related.sort_by_key(|entry| std::cmp::Reverse(entry.updated));
     related.truncate(FAMILY_RUNS);
-    let cores = median(
-        related
-            .iter()
-            .filter_map(|entry| entry.cores.last().copied())
-            .collect(),
-    );
     let memory_mib = median(
         related
             .iter()
@@ -295,25 +231,20 @@ pub fn lookup(root: &Path, key: &str) -> Usage {
             .collect(),
     );
     Usage {
-        cores: cores.into_iter().collect(),
         memory_mib: memory_mib.into_iter().map(|mib| mib as u64).collect(),
         own_memory: false,
         wall_seconds,
     }
 }
 
-pub fn record(root: &Path, key: &str, cores: f64, memory_mib: Option<u64>) -> Result<()> {
+pub fn record(root: &Path, key: &str, memory_mib: u64) -> Result<()> {
     update(root, key, |entry| {
-        entry.cores.push(cores);
-        keep_latest(&mut entry.cores);
-        if let Some(memory_mib) = memory_mib {
-            entry.memory_mib.push(memory_mib);
-            keep_latest(&mut entry.memory_mib);
-        }
+        entry.memory_mib.push(memory_mib);
+        keep_latest(&mut entry.memory_mib);
     })
 }
 
-/// Wall time is kept for every run, including those in the fast lane whose CPU
+/// Wall time is kept for every run, including those in the fast lane whose memory
 /// says nothing about what a full build would need.
 pub fn record_wall(root: &Path, key: &str, wall_seconds: f64) -> Result<()> {
     update(root, key, |entry| {
@@ -363,7 +294,6 @@ mod tests {
         Config {
             cpu_capacity: 8,
             memory_capacity_mib: 9216,
-            max_builds: 1,
             ..Config::default()
         }
     }
@@ -388,7 +318,6 @@ mod tests {
         let config = Config {
             cpu_capacity: 6,
             memory_capacity_mib: 8192,
-            max_builds: 1,
             ..config()
         };
         for flags in [
@@ -404,51 +333,12 @@ mod tests {
             assert!(test.managed);
             let reserved = budget(&config, &test, &Usage::default())
                 .unwrap_or_else(|| config.request_budget(Admission::Metered, test.managed));
-            assert_eq!((reserved.cpu, reserved.memory_mib), (6, 8192));
+            assert_eq!((reserved.cpu, reserved.memory_mib), (6, 2048));
             let policy = crate::bazel::arguments(&test, &reserved, &config, None);
             let policy = policy[0].to_string_lossy();
             assert!(policy.contains("flag_name:'jobs' set_value {flag_value:'1'"));
             assert!(policy.contains("flag_value:'cpu=6'"));
-            let learned = budget(&config, &test, &Usage::cores(&[0.1])).unwrap();
-            assert_eq!((learned.cpu, learned.memory_mib), (2, 2730));
         }
-    }
-
-    #[test]
-    fn a_small_test_run_is_estimated_below_the_whole_machine() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = workspace(&root.path().join("w"));
-        let test = invocation(&["test", "//:unit"], &workspace);
-        let config = config();
-        let whole = config.request_budget(Admission::Metered, true);
-        assert_eq!((whole.cpu, whole.memory_mib), (8, 9216));
-
-        let cached = observe(4.0, 30.0, whole.cpu, whole.cpu, &config);
-        let estimated = budget(&config, &test, &Usage::cores(&[cached])).unwrap();
-        assert_eq!((estimated.cpu, estimated.memory_mib), (2, 2304));
-        assert!(estimated.cpu < whole.cpu && estimated.memory_mib < whole.memory_mib);
-        assert_eq!(
-            estimated.estimate,
-            Some(Estimate {
-                measured_memory: false,
-                cpu: 2,
-                memory_mib: 2304
-            })
-        );
-
-        let compiling = observe(7.5 * 300.0, 300.0, whole.cpu, whole.cpu, &config);
-        let usage = Usage::cores(&[cached, compiling]);
-        assert_eq!(budget(&config, &test, &usage).unwrap().cpu, 8);
-        assert!(budget(&config, &test, &Usage::default()).is_none());
-        assert!(budget(&config, &invocation(&["info"], &workspace), &usage).is_none());
-    }
-
-    #[test]
-    fn a_run_held_back_by_its_estimate_asks_for_the_machine_next_time() {
-        let config = config();
-        assert_eq!(observe(1.8 * 60.0, 60.0, 2, 2, &config), 8.0);
-        assert!(observe(0.5 * 60.0, 60.0, 2, 2, &config) < 1.0);
-        assert!(observe(1.1, 0.28, 8, 8, &config) < 0.2);
     }
 
     #[test]
@@ -484,11 +374,14 @@ mod tests {
         );
 
         let state = root.path().join("state");
-        for cores in [0.4, 0.6, 0.8, 1.0] {
-            record(&state, &in_main, cores, None).unwrap();
+        for peak in [400, 600, 800, 1000] {
+            record(&state, &in_main, peak).unwrap();
         }
-        assert_eq!(lookup(&state, &in_worktree).cores, vec![0.6, 0.8, 1.0]);
-        assert!(lookup(&state, "unknown").cores.is_empty());
+        assert_eq!(
+            lookup(&state, &in_worktree).memory_mib,
+            vec![600, 800, 1000]
+        );
+        assert!(lookup(&state, "unknown").memory_mib.is_empty());
     }
 
     #[test]
@@ -532,8 +425,8 @@ mod tests {
         );
 
         let state = root.path().join("state");
-        record(&state, &filtered, 0.9, None).unwrap();
-        assert_eq!(lookup(&state, &other_filter).cores, vec![0.9]);
+        record(&state, &filtered, 900).unwrap();
+        assert_eq!(lookup(&state, &other_filter).memory_mib, vec![900]);
     }
 
     #[test]
@@ -542,37 +435,37 @@ mod tests {
         let elsewhere = workspace(&root.path().join("elsewhere"));
         let workspace = workspace(&root.path().join("w"));
         let state = root.path().join("state");
-        for (target, cores) in [("//:a", 1.0), ("//:b", 3.0), ("//:c", 5.0)] {
+        for (target, peak) in [("//:a", 1000), ("//:b", 1400), ("//:c", 5000)] {
             let test = invocation(&["test", target], &workspace);
-            record(&state, &key(&test, &workspace), cores, None).unwrap();
+            record(&state, &key(&test, &workspace), peak).unwrap();
         }
         let build = invocation(&["build", "//:a"], &workspace);
-        record(&state, &key(&build, &workspace), 8.0, None).unwrap();
+        record(&state, &key(&build, &workspace), 8000).unwrap();
         let foreign = invocation(&["test", "//:a"], &elsewhere);
-        record(&state, &key(&foreign, &elsewhere), 8.0, None).unwrap();
+        record(&state, &key(&foreign, &elsewhere), 8000).unwrap();
 
         let new = invocation(&["test", "//:new"], &workspace);
         let history = lookup(&state, &key(&new, &workspace));
-        assert_eq!(history.cores, vec![3.0]);
+        assert_eq!(history.memory_mib, vec![1400]);
         let estimated = budget(&config(), &new, &history).unwrap();
-        assert_eq!((estimated.cpu, estimated.memory_mib), (4, 4608));
-        assert!(estimated.estimate.is_some());
+        assert_eq!((estimated.cpu, estimated.memory_mib), (8, 1750));
+        assert!(!estimated.estimate.unwrap().measured_memory);
 
         let unseen = invocation(&["test", "//:new"], &root.path().join("unseen"));
         assert!(
             lookup(&state, &key(&unseen, &root.path().join("unseen")))
-                .cores
+                .memory_mib
                 .is_empty()
         );
     }
 
     #[test]
-    fn without_any_history_a_run_asks_for_what_it_did_before() {
+    fn without_any_history_there_is_no_estimate() {
         let root = tempfile::tempdir().unwrap();
         let workspace = workspace(&root.path().join("w"));
         let test = invocation(&["test", "//:unit"], &workspace);
         let history = lookup(&root.path().join("state"), &key(&test, &workspace));
-        assert!(history.cores.is_empty());
+        assert!(history.memory_mib.is_empty());
         assert!(budget(&config(), &test, &history).is_none());
     }
 
@@ -591,26 +484,24 @@ mod tests {
 
         let test = invocation(&["test", "//:unit", "--test_filter=Fast"], &workspace);
         let key = key(&test, &workspace);
-        assert_eq!(lookup(&state, &key).cores, vec![4.0]);
-        record(&state, &key, 1.0, Some(900)).unwrap();
-        let usage = lookup(&state, &key);
-        assert_eq!((usage.cores, usage.memory_mib), (vec![1.0], vec![900]));
+        assert!(lookup(&state, &key).memory_mib.is_empty());
+        record(&state, &key, 900).unwrap();
+        assert_eq!(lookup(&state, &key).memory_mib, vec![900]);
     }
 
     #[test]
-    fn a_reservation_trimmed_by_memory_pressure_is_not_recorded_as_the_whole_machine() {
-        let config = config();
-        assert_eq!(observe(0.9 * 60.0, 60.0, 4, 1, &config), 0.9);
-        assert_eq!(observe(0.9 * 60.0, 60.0, 1, 1, &config), 8.0);
-    }
-
-    #[test]
-    fn one_inflated_sample_does_not_reserve_the_whole_machine() {
+    fn a_guardian_of_an_older_version_still_reads_the_file() {
+        #[derive(Deserialize)]
+        struct OldEntry {
+            cores: Vec<f64>,
+            updated: u64,
+        }
         let root = tempfile::tempdir().unwrap();
-        let workspace = workspace(root.path());
-        let test = invocation(&["test", "//:unit"], &workspace);
-        let estimated = budget(&config(), &test, &Usage::cores(&[0.7, 8.0, 0.8, 0.9])).unwrap();
-        assert_eq!(estimated.cpu, 2);
+        record(root.path(), "key", 900).unwrap();
+        let bytes = std::fs::read(root.path().join("estimates.json")).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entry: OldEntry = serde_json::from_value(file["entries"]["key"].clone()).unwrap();
+        assert!(entry.cores.is_empty() && entry.updated > 0);
     }
 
     #[test]
@@ -624,44 +515,21 @@ mod tests {
     }
 
     #[test]
-    fn a_prediction_is_twice_the_longest_latest_run_and_none_without_runs() {
-        assert_eq!(Usage::default().predicted_wall_ms(), None);
-        assert_eq!(
-            Usage::walls(&[30.0, 120.0, 45.5]).predicted_wall_ms(),
-            Some(240_000)
-        );
-    }
-
-    #[test]
-    fn wall_time_is_kept_per_key_without_replacing_the_cpu_samples_of_the_family() {
+    fn wall_time_is_kept_per_key_without_replacing_the_memory_of_the_family() {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state");
         let workspace = workspace(&root.path().join("w"));
         let unit = key(&invocation(&["test", "//:unit"], &workspace), &workspace);
         let other = key(&invocation(&["test", "//:other"], &workspace), &workspace);
-        record(&state, &other, 4.0, None).unwrap();
+        record(&state, &other, 4000).unwrap();
         for wall in [2.0, 3.0, 4.0, 5.0] {
             record_wall(&state, &unit, wall).unwrap();
         }
         let usage = lookup(&state, &unit);
         assert_eq!(usage.wall_seconds, vec![3.0, 4.0, 5.0]);
-        assert_eq!(usage.cores, vec![4.0]);
+        assert_eq!(usage.memory_mib, vec![4000]);
         assert!(usage.predicts_cheap());
         assert!(lookup(&state, &other).wall_seconds.is_empty());
-    }
-
-    #[test]
-    fn measured_memory_replaces_the_share_derived_from_cpu() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = workspace(root.path());
-        let test = invocation(&["build", "//:unit"], &workspace);
-        let usage = Usage {
-            cores: vec![4.0],
-            memory_mib: vec![1000, 9000, 1200],
-            ..Usage::default()
-        };
-        let estimated = budget(&config(), &test, &usage).unwrap();
-        assert_eq!((estimated.cpu, estimated.memory_mib), (5, 1500));
     }
 
     #[test]
@@ -677,11 +545,9 @@ mod tests {
         }});
         std::fs::write(state.join("estimates.json"), old.to_string()).unwrap();
         let config = config();
-        let unmeasured = budget(&config, &build, &lookup(&state, &own)).unwrap();
-        assert_eq!(unmeasured.memory_mib, 9216 * 5 / 8);
-        assert!(!unmeasured.estimate.unwrap().measured_memory);
+        assert!(budget(&config, &build, &lookup(&state, &own)).is_none());
 
-        record(&state, &own, 4.0, Some(1600)).unwrap();
+        record(&state, &own, 1600).unwrap();
         let measured = budget(&config, &build, &lookup(&state, &own)).unwrap();
         assert_eq!(measured.memory_mib, 2000);
         assert!(measured.estimate.unwrap().measured_memory);
@@ -702,12 +568,23 @@ mod tests {
     fn a_test_is_sized_by_its_warm_runs() {
         let root = tempfile::tempdir().unwrap();
         let workspace = workspace(root.path());
-        let usage = Usage::cores(&[8.0, 0.7, 0.8]);
-        let test = invocation(&["test", "//:unit"], &workspace);
-        assert_eq!(budget(&config(), &test, &usage).unwrap().cpu, 2);
-        let build = invocation(&["build", "//:unit"], &workspace);
-        assert_eq!(budget(&config(), &build, &usage).unwrap().cpu, 2);
-        let cold_only = Usage::cores(&[8.0]);
-        assert_eq!(budget(&config(), &test, &cold_only).unwrap().cpu, 8);
+        let sized = |command, peaks: &[u64]| {
+            let usage = Usage {
+                memory_mib: peaks.to_vec(),
+                ..Usage::default()
+            };
+            budget(
+                &config(),
+                &invocation(&[command, "//:unit"], &workspace),
+                &usage,
+            )
+            .unwrap()
+        };
+        assert_eq!(sized("test", &[9000, 1000, 1200]).memory_mib, 1375);
+        assert_eq!(sized("build", &[9000, 1000, 1200]).memory_mib, 1500);
+        let cold_only = sized("test", &[9000]);
+        assert_eq!(cold_only.memory_mib, config().memory_slot());
+        assert_eq!(cold_only.estimate.unwrap().memory_mib, 11_250);
+        assert_eq!(cold_only.cpu, 8);
     }
 }

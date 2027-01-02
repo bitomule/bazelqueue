@@ -921,6 +921,23 @@ pub fn established_clients(_server: &Identity) -> Option<u32> {
     None
 }
 
+/// The server now answering for the recorded one's output base. Bazel replaces a server
+/// that idled out, or whose startup options changed, without telling its callers.
+pub fn current_server(recorded: &crate::protocol::NativeServer) -> Identity {
+    if alive(&recorded.identity) {
+        return recorded.identity.clone();
+    }
+    std::fs::read_to_string(Path::new(&recorded.output_base).join("server/server.pid.txt"))
+        .ok()
+        .and_then(|pid| identity(pid.trim().parse().ok()?))
+        .map(|identity| crate::protocol::NativeServer {
+            identity,
+            ..recorded.clone()
+        })
+        .filter(server_matches)
+        .map_or_else(|| recorded.identity.clone(), |server| server.identity)
+}
+
 pub fn bazel_servers(workspace: &str) -> Result<Vec<crate::protocol::NativeServer>> {
     let mut system = System::new();
     system.refresh_processes_specifics(

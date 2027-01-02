@@ -148,6 +148,21 @@ fn disk_headroom(state: Option<u64>, output_bases: Option<u64>, margin_mib: u64)
     }
 }
 
+fn resident_memory(jobs: &[Job]) -> HashMap<String, u64> {
+    let mut jobs = jobs.to_vec();
+    for job in jobs.iter_mut().filter(|job| job.holds_metered_capacity()) {
+        if let Some(server) = &mut job.server {
+            server.identity = platform::current_server(server);
+        }
+    }
+    jobs.iter()
+        .filter_map(|job| {
+            let owners = crate::resources::resident_owners(&jobs, job)?;
+            Some((job.request.id.clone(), platform::process_memory(&owners)))
+        })
+        .collect()
+}
+
 fn read_server(paths: &Paths, job: &Job, server: &NativeServer, at_ms: u64) -> Reading {
     #[cfg(feature = "test-fixtures")]
     if let Ok(value) = fs::read_to_string(paths.root.join("stall.json"))
@@ -1044,7 +1059,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                     if let Ok(updated)=Config::load(&paths) {config=updated;}
                     let sampled_jobs=store.jobs()?;
                     let sample=sample_resources(&paths, &config, &mut sampler, started.elapsed().as_millis() as u64, &sampled_jobs);
-                    crate::resources::refresh_resident(&sample,&mut resident,||sampled_jobs.iter().filter_map(|job|Some((job.request.id.clone(),platform::process_memory(&crate::resources::resident_owners(&sampled_jobs,job)?)))).collect());
+                    crate::resources::refresh_resident(&sample,&mut resident,||resident_memory(&sampled_jobs));
                     let builds=sampled_jobs.iter().filter(|job|job.holds_build_capacity() && job.request.prepared).filter_map(|job|Some((job.request.id.clone(),job.request.lane.clone(),*resident.get(&job.request.id)?)));
                     reserved_mib.retain(|id,_|sampled_jobs.iter().any(|job|&job.request.id==id));
                     reserved_mib.extend(sampled_jobs.iter().filter(|job|job.holds_build_capacity()).map(|job|(job.request.id.clone(),job.request.budget.memory_mib)));
@@ -1079,16 +1094,6 @@ pub async fn run(paths: Paths) -> Result<()> {
             for job in &mut jobs {
                 if job.terminal() {
                     continue;
-                }
-                if job.state == "queued"
-                    && job.metered()
-                    && (job.request.budget.cpu > config.cpu_capacity
-                        || job.request.budget.memory_mib > config.memory_capacity_mib)
-                {
-                    job.request.budget = config.budget(!job.request.budget.exclusive);
-                }
-                if job.state == "queued" && job.metered() {
-                    scheduler::fit_queued(&mut job.request.budget, &config, mode);
                 }
                 if !platform::alive(&job.request.owner) {
                     let retiring = job.retiring_server.is_some();
@@ -1194,23 +1199,16 @@ pub async fn run(paths: Paths) -> Result<()> {
                     });
                 }
             }
-            let run_owners: Vec<_> = jobs
-                .iter()
-                .filter(|job| job.state == "run_phase")
-                .filter_map(|job| job.child.clone())
-                .collect();
+            let now_ms = unix_ms();
             let mut capacity = Capacity {
                 pressure: mode,
                 drained: store.drained()?,
-                run_memory_mib: platform::process_memory(&run_owners),
                 new_memory_mib: monitor
                     .headroom(&config)
                     .saturating_sub(crate::resources::promised_growth(&jobs, &resident)),
                 resident_mib: resident.clone(),
                 reason: monitor.signals.reason.clone(),
-                now_ms: unix_ms(),
                 limit: monitor.signals.limit,
-                swap_growing: monitor.swap_growing(),
             };
             let connected = |job: &&Job| {
                 job.state != "queued"
@@ -1219,7 +1217,6 @@ pub async fn run(paths: Paths) -> Result<()> {
                             .get(&job.request.id)
                             .is_none_or(|time| tokio::time::Instant::now() >= *time))
             };
-            let now_ms = capacity.now_ms;
             let candidates: Vec<_> = jobs.iter().filter(connected).cloned().collect();
             for sequence in scheduler::fast_lane(&candidates, &config, &capacity) {
                 let job = jobs
@@ -1245,33 +1242,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                 }
                 notices.remove(&job.request.id);
             }
-            let limit = scheduler::admission_budget(&config, mode);
-            let remaining_memory = limit.memory_mib.saturating_sub(capacity.run_memory_mib);
-            if remaining_memory >= 256 && !jobs.iter().any(|job| job.holds_build_capacity()) {
-                for job in jobs.iter_mut().filter(|job| {
-                    job.state == "queued"
-                        && job.metered()
-                        && (!job.request.prepared
-                            || (!job.request.budget.exclusive && job.request.command != "exec"))
-                }) {
-                    job.request.budget.memory_mib =
-                        job.request.budget.memory_mib.min(remaining_memory);
-                }
-            }
-            let candidates: Vec<_> = jobs.iter().filter(connected).cloned().collect();
-            let mut profiled = candidates;
-            scheduler::allocate_queued(&mut profiled, &config, &capacity);
-            scheduler::raise_to_measured(&mut profiled, &config, &capacity, |lane| {
-                lane_memory.needed_mib(lane)
-            });
-            scheduler::size_large(&mut profiled, &config, &capacity);
-            for updated in profiled.iter().filter(|job| job.state == "queued") {
-                if let Some(job) = jobs.iter_mut().find(|job| job.sequence == updated.sequence)
-                    && job.request.budget != updated.request.budget
-                {
-                    job.request.budget = updated.request.budget.clone();
-                }
-            }
+            scheduler::size_queued(&mut jobs, &config, |lane| lane_memory.needed_mib(lane));
             for job in jobs.iter().filter(|job| {
                 job.state == "queued"
                     && previous_budgets.get(&job.sequence) != Some(&job.request.budget)
@@ -1279,7 +1250,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                 store.save(job)?;
             }
             let candidates: Vec<_> = jobs.iter().filter(connected).cloned().collect();
-            let grants = scheduler::grants(&candidates, &config, &capacity);
+            let grants = scheduler::grants(&candidates, &capacity);
             record_passes(&store, &mut jobs, &grants.overtaken)?;
             for sequence in &grants.chosen {
                 let job = jobs
@@ -1314,7 +1285,7 @@ pub async fn run(paths: Paths) -> Result<()> {
             for job in waiting.iter() {
                 let position = scheduler::queue_position(&jobs, job);
                 let (kind, reason) =
-                    scheduler::waiting(job, &jobs, &capacity, grants.holds.get(&job.sequence));
+                    scheduler::waiting(job, &jobs, &capacity, grants.held_for.get(&job.sequence));
                 *held_by.entry(kind).or_insert(0) += 1;
                 let notice = (position, reason.clone());
                 if notices.get(&job.request.id) != Some(&notice)
@@ -1358,13 +1329,6 @@ pub async fn run(paths: Paths) -> Result<()> {
                 busy: jobs
                     .iter()
                     .any(|job| job.metered() && job.state == "running"),
-                reserved_cpu_percent: jobs
-                    .iter()
-                    .filter(|job| job.holds_build_capacity())
-                    .map(|job| f64::from(job.request.budget.cpu))
-                    .sum::<f64>()
-                    * 100.0
-                    / f64::from(config.cpu_capacity),
                 reserved_memory_percent: jobs
                     .iter()
                     .filter(|job| job.holds_build_capacity())
@@ -1411,13 +1375,8 @@ fn handle(
                 .jobs()?
                 .into_iter()
                 .find(|job| job.request.id == request.id);
-            if existing.is_none()
-                && (request.budget.cpu == 0
-                    || request.budget.memory_mib == 0
-                    || request.budget.cpu > config.cpu_capacity
-                    || request.budget.memory_mib > config.memory_capacity_mib)
-            {
-                bail!("request budget does not fit coordinator capacity");
+            if existing.is_none() && (request.budget.cpu == 0 || request.budget.memory_mib == 0) {
+                bail!("request budget is empty");
             }
             let job = store.register(request)?;
             connection_ids.insert(connection, job.request.id.clone());
@@ -1462,11 +1421,6 @@ fn handle(
                             .memory_pressure()
                             .map_or("unavailable", |level| level.name())
                             .into(),
-                        constrained: matches!(
-                            monitor.mode(),
-                            Pressure::Constrained | Pressure::Overloaded
-                        )
-                        .then(|| scheduler::admission_budget(config, monitor.mode())),
                         held: monitor.mode() == Pressure::Held,
                         cpu_capacity: config.cpu_capacity,
                         memory_capacity_mib: config.memory_capacity_mib,
@@ -1555,19 +1509,13 @@ fn handle(
                     budget,
                     up_to_date,
                 } if job.state == "preparing" => {
-                    if budget.cpu == 0
-                        || budget.memory_mib == 0
-                        || budget.cpu > config.cpu_capacity
-                        || budget.memory_mib > config.memory_capacity_mib
-                    {
-                        bail!("prepared budget cannot fit");
+                    if budget.cpu == 0 || budget.memory_mib == 0 {
+                        bail!("prepared budget is empty");
                     }
                     job.request.lane = lane;
                     job.request.prepared = true;
                     job.server = server;
-                    let admitting =
-                        matches!(monitor.mode(), Pressure::Normal | Pressure::Overloaded)
-                            && !store.drained()?;
+                    let admitting = monitor.mode() == Pressure::Normal && !store.drained()?;
                     match (&job.fast, up_to_date) {
                         (FastLane::Checking { .. }, Some(true)) if admitting => {
                             job.fast = FastLane::Admitted;
@@ -1917,7 +1865,6 @@ mod tests {
                     workspace: "workspace".into(),
                     fast_lane: false,
                     predicted_cheap: false,
-                    predicted_wall_ms: None,
                 })
                 .unwrap();
             job.state = state.into();

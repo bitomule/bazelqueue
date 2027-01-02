@@ -151,7 +151,6 @@ impl Fixture {
                             executable: Some(env!("CARGO_BIN_EXE_bazelqueue").into()),
                             drained,
                             pressure: "healthy".into(),
-                            constrained: None,
                             held: false,
                             cpu_capacity: 1,
                             memory_capacity_mib: 1024,
@@ -280,7 +279,7 @@ fn upgrade_failure_restores_previous_managed_installation_and_original_backups()
         fs::remove_file(fixture.paths.root.join("current")).unwrap();
         symlink(&previous, fixture.paths.root.join("current")).unwrap();
         let mut config = Config::load(&fixture.paths).unwrap();
-        config.max_builds = 1;
+        config.jobs = 7;
         config.hooks = vec![bazelqueue::config::Hook {
             program: fixture.home.path().join("user-hook"),
             arguments: Vec::new(),

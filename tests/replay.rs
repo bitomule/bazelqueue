@@ -7,6 +7,7 @@ use bazelqueue::{
     estimate::Usage,
     platform::Identity,
     protocol::{Budget, FastLane, Job, NativeServer, Priority, Request},
+    resources,
     scheduler::{self, Capacity, Pressure},
 };
 use std::collections::HashMap;
@@ -27,8 +28,7 @@ pub struct Run {
 
 #[derive(Clone, Copy)]
 pub struct Scenario {
-    /// Share of every ten minutes the host spends overloaded; the rest is normal.
-    pub overloaded: f64,
+    /// What the Mac could give with none of these runs going.
     pub headroom_mib: u64,
     pub improved: bool,
 }
@@ -42,7 +42,6 @@ fn config() -> Config {
     Config {
         cpu_capacity: 9,
         memory_capacity_mib: 11_264,
-        max_builds: 2,
         fast_lane_slots: 2,
         action_memory_mib: Some(6144),
         worker_instances: 2,
@@ -58,14 +57,14 @@ fn identity(pid: u32) -> Identity {
 }
 
 fn request(run: &Run, sequence: u64, cheap: bool, predicted: bool) -> Request {
-    let (cpu, memory_mib) = if cheap { (3, 1800) } else { (5, 2300) };
+    let memory_mib = if cheap { 1800 } else { 2300 };
     Request {
         id: sequence.to_string(),
         owner: identity(1),
         lane: run.workspace.clone(),
         command: if run.test { "test" } else { "build" }.into(),
         budget: Budget {
-            cpu,
+            cpu: 9,
             memory_mib,
             exclusive: false,
             estimate: None,
@@ -75,7 +74,6 @@ fn request(run: &Run, sequence: u64, cheap: bool, predicted: bool) -> Request {
         fast_lane: run.test,
         predicted_cheap: predicted,
         priority: Priority::Normal,
-        predicted_wall_ms: None,
     }
 }
 
@@ -187,7 +185,6 @@ pub fn replay(history: &[Run], scenario: Scenario) -> Outcome {
                 request(&run, sequence, cheap, predicted),
                 "queued",
             );
-            queued.request.predicted_wall_ms = usage.predicted_wall_ms();
             queued.queued_at_ms = Some(millis(now));
             jobs.push(queued);
             registered_at.insert(sequence, run.registered);
@@ -208,30 +205,17 @@ pub fn replay(history: &[Run], scenario: Scenario) -> Outcome {
                     }
                 }
             }
-            let pressure = if (now % 600.0) / 600.0 < scenario.overloaded {
-                Pressure::Overloaded
-            } else {
-                Pressure::Normal
-            };
+            let promised = resources::promised_growth(&jobs, &HashMap::new());
             let capacity = Capacity {
-                pressure,
+                pressure: Pressure::Normal,
                 drained: false,
-                run_memory_mib: 0,
-                new_memory_mib: scenario.headroom_mib,
+                new_memory_mib: scenario.headroom_mib.saturating_sub(promised),
                 resident_mib: resident,
                 reason: None,
-                now_ms: millis(now),
                 limit: None,
-                swap_growing: false,
             };
             let mut progressed = false;
-            let open = scenario.improved || pressure == Pressure::Normal;
-            let chosen = if open {
-                scheduler::fast_lane(&jobs, &config, &capacity)
-            } else {
-                Vec::new()
-            };
-            for sequence in chosen {
+            for sequence in scheduler::fast_lane(&jobs, &config, &capacity) {
                 let job = jobs
                     .iter_mut()
                     .find(|job| job.sequence == sequence)
@@ -257,9 +241,10 @@ pub fn replay(history: &[Run], scenario: Scenario) -> Outcome {
                 }
                 progressed = true;
             }
-            let mut allocated = jobs.clone();
-            scheduler::allocate_queued(&mut allocated, &config, &capacity);
-            for sequence in scheduler::eligible(&allocated, &config, &capacity) {
+            if progressed {
+                continue;
+            }
+            for sequence in scheduler::eligible(&jobs, &capacity) {
                 let job = jobs
                     .iter_mut()
                     .find(|job| job.sequence == sequence)
@@ -362,7 +347,7 @@ fn run(registered: f64, ran: f64, workspace: &str, test: bool) -> Run {
 }
 
 #[test]
-fn a_cheap_test_waits_behind_builds_unless_it_is_predicted_cheap() {
+fn a_cheap_test_waits_behind_builds_unless_its_live_server_is_counted() {
     let history = [
         run(0.0, 1.0, "w", true),
         run(10.0, 1.0, "w", true),
@@ -372,8 +357,7 @@ fn a_cheap_test_waits_behind_builds_unless_it_is_predicted_cheap() {
         run(100_000.0, 1.0, "w", true),
     ];
     let scenario = |improved| Scenario {
-        overloaded: 1.0,
-        headroom_mib: 4096,
+        headroom_mib: 5500,
         improved,
     };
     let before = replay(&history, scenario(false)).cheap_waits;
@@ -387,20 +371,18 @@ fn a_cheap_test_waits_behind_builds_unless_it_is_predicted_cheap() {
 fn replay_the_recorded_history() {
     let directory = std::env::var("BAZELQUEUE_REPLAY_RUNS").expect("BAZELQUEUE_REPLAY_RUNS");
     let history = load(std::path::Path::new(&directory));
-    for overloaded in [0.0, 0.2, 0.4, 0.6, 0.7, 0.8, 1.0] {
+    for headroom_mib in [3072, 6144, 9216] {
         for improved in [false, true] {
             let outcome = replay(
                 &history,
                 Scenario {
-                    overloaded,
-                    headroom_mib: 1082,
+                    headroom_mib,
                     improved,
                 },
             );
             let name = format!(
-                "{} overloaded {:>3.0}%",
-                if improved { "after " } else { "before" },
-                overloaded * 100.0
+                "{} {headroom_mib} MiB",
+                if improved { "fast lane " } else { "no history" }
             );
             println!("{}", summary(&name, &outcome.waits));
             println!("{}", summary("   cheap runs only", &outcome.cheap_waits));

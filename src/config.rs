@@ -10,8 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Peak resident memory of Alondra's Bazel server during an up-to-date check was 0.7-0.9 GiB.
-const FAST_LANE_MEMORY_MIB: u64 = 1536;
+/// A Bazel server peaked at 0.7-0.9 GiB during an up-to-date check.
+const SERVER_MEMORY_MIB: u64 = 1536;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,22 +20,19 @@ pub struct Config {
     pub bazel_backend: Option<PathBuf>,
     pub cpu_capacity: u32,
     pub memory_capacity_mib: u64,
-    pub max_builds: usize,
     pub jobs: u32,
     /// Bazel's local action memory; unset, it follows `memory_capacity_mib`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_memory_mib: Option<u64>,
-    /// Memory a build starts with when what it usually peaks at is not free; unset, a
-    /// quarter of `memory_capacity_mib`. 0 makes it wait for its whole peak.
+    /// Most memory that has to be free for a build to start, however large it usually
+    /// grows; unset or 0, a quarter of `memory_capacity_mib`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_slot_mib: Option<u64>,
     pub worker_instances: u32,
     pub managed: bool,
-    pub constrained_divisor: u32,
     pub memory_safety_mib: u64,
     /// Count what macOS can still free by compressing before its warning level.
     pub count_compressible_memory: bool,
-    pub swap_thrashing_mib_per_min: u64,
     pub disk_safety_mib: u64,
     /// Up-to-date checks and the runs they admit at once; 0 turns the fast lane off.
     pub fast_lane_slots: u32,
@@ -68,16 +65,13 @@ impl Default for Config {
             bazel_backend: None,
             cpu_capacity: cpu,
             memory_capacity_mib: budget,
-            max_builds: 2.min(cpu as usize).min((budget / 256) as usize),
             jobs: 64,
             action_memory_mib: None,
             memory_slot_mib: None,
             worker_instances: 2,
             managed: true,
-            constrained_divisor: 4,
             memory_safety_mib: 1024,
             count_compressible_memory: true,
-            swap_thrashing_mib_per_min: 64,
             disk_safety_mib: 10240,
             fast_lane_slots: 2,
             stall_minutes: 10,
@@ -124,13 +118,12 @@ impl Config {
             .unwrap_or_else(|| derived_action_memory(self.memory_capacity_mib))
     }
     /// Never below what a Bazel server alone needs.
-    pub fn memory_slot(&self) -> Option<u64> {
-        match self.memory_slot_mib {
-            Some(0) => None,
-            Some(slot) => Some(slot),
-            None => Some(self.memory_capacity_mib / 4),
-        }
-        .map(|slot| slot.max(FAST_LANE_MEMORY_MIB).min(self.memory_capacity_mib))
+    pub fn memory_slot(&self) -> u64 {
+        self.memory_slot_mib
+            .filter(|slot| *slot > 0)
+            .unwrap_or(self.memory_capacity_mib / 4)
+            .max(SERVER_MEMORY_MIB)
+            .min(self.memory_capacity_mib)
     }
     fn action_memory_problem(&self) -> Option<String> {
         let action = self.action_memory_mib?;
@@ -156,21 +149,13 @@ impl Config {
         }
         if self.cpu_capacity == 0
             || self.memory_capacity_mib < 256
-            || self.max_builds == 0
             || !(1..=5000).contains(&self.jobs)
             || self.worker_instances == 0
-            || self.constrained_divisor == 0
             || self.memory_safety_mib == 0
-            || self.swap_thrashing_mib_per_min == 0
             || self.disk_safety_mib == 0
             || self.log_limit_bytes == 0
         {
-            bail!("resource capacities and concurrency must be positive");
-        }
-        if self.max_builds > usize::try_from(self.cpu_capacity)?
-            || self.max_builds as u64 > self.memory_capacity_mib / 256
-        {
-            bail!("concurrency must fit positive CPU and at least 256 MiB per invocation");
+            bail!("resource capacities must be positive");
         }
         if let Some(problem) = self.action_memory_problem() {
             bail!("{problem}");
@@ -180,18 +165,12 @@ impl Config {
     pub fn stall_window_ms(&self) -> u64 {
         u64::from(self.stall_minutes) * 60_000
     }
+    /// Every build may use all the CPUs: macOS divides them among the builds that run,
+    /// again each instant, which a share fixed at the start cannot do.
     pub fn budget(&self, managed: bool) -> Budget {
         Budget {
-            cpu: if managed {
-                (self.cpu_capacity / self.max_builds as u32).max(1)
-            } else {
-                self.cpu_capacity
-            },
-            memory_mib: if managed {
-                self.memory_capacity_mib / self.max_builds as u64
-            } else {
-                self.memory_capacity_mib
-            },
+            cpu: self.cpu_capacity,
+            memory_mib: self.memory_slot(),
             exclusive: !managed,
             estimate: None,
         }
@@ -208,33 +187,11 @@ impl Config {
             },
         }
     }
-    /// A single smaller invocation during critical pressure or active swap thrashing.
-    pub fn constrained_budget(&self) -> Budget {
-        Budget {
-            cpu: (self.cpu_capacity / self.constrained_divisor).max(1),
-            memory_mib: (self.memory_capacity_mib / u64::from(self.constrained_divisor))
-                .max(1024)
-                .min(self.memory_capacity_mib),
-            exclusive: false,
-            estimate: None,
-        }
-    }
-    /// CPU overload mostly comes from outside the queue, so waiting frees nothing: the
-    /// queue goes on at half size. Memory is not what is short, so it stays whole.
-    pub fn overload_budget(&self) -> Budget {
-        Budget {
-            cpu: self.cpu_capacity.div_ceil(2).max(self.fast_budget().cpu),
-            memory_mib: self.memory_capacity_mib,
-            exclusive: false,
-            estimate: None,
-        }
-    }
-    /// A Bazel server analysing or running cached work. Its CPU matches the worker
-    /// count of an ordinary run, so the check never restarts the persistent workers.
+    /// A Bazel server analysing or running cached work.
     pub fn fast_budget(&self) -> Budget {
         Budget {
-            cpu: self.worker_instances.min(self.cpu_capacity).max(1),
-            memory_mib: FAST_LANE_MEMORY_MIB.min(self.memory_capacity_mib),
+            cpu: self.cpu_capacity,
+            memory_mib: SERVER_MEMORY_MIB.min(self.memory_capacity_mib),
             exclusive: false,
             estimate: None,
         }
@@ -309,57 +266,30 @@ pub fn workspace(cwd: &Path) -> PathBuf {
 mod tests {
     use super::*;
     #[test]
-    fn uneven_cpu_capacity_admits_every_configured_share() {
-        let config = Config {
-            cpu_capacity: 11,
-            max_builds: 2,
-            ..Config::default()
-        };
-        assert_eq!(config.budget(true).cpu, 5);
-        assert!(config.budget(true).cpu * 2 <= config.cpu_capacity);
-        assert_eq!(config.budget(false).cpu, 11);
-    }
-    #[test]
-    fn constrained_budget_is_a_quarter_with_floors() {
-        let config = Config {
-            cpu_capacity: 8,
-            memory_capacity_mib: 9216,
-            ..Config::default()
-        };
-        assert_eq!(
-            config.constrained_budget(),
-            Budget {
-                cpu: 2,
-                memory_mib: 2304,
-                exclusive: false,
-                estimate: None,
-            }
-        );
-        let small = Config {
-            cpu_capacity: 2,
-            memory_capacity_mib: 768,
-            action_memory_mib: Some(512),
-            ..Config::default()
-        };
-        assert_eq!(small.constrained_budget().cpu, 1);
-        assert_eq!(small.constrained_budget().memory_mib, 768);
-        assert!(
+    fn a_slot_of_zero_or_unset_is_a_quarter_and_never_less_than_a_server() {
+        let slot = |memory_capacity_mib, memory_slot_mib| {
             Config {
-                constrained_divisor: 0,
+                memory_capacity_mib,
+                memory_slot_mib,
                 ..Config::default()
             }
-            .validate()
-            .is_err()
-        );
+            .memory_slot()
+        };
+        assert_eq!(slot(11_264, None), 2816);
+        assert_eq!(slot(11_264, Some(0)), 2816);
+        assert_eq!(slot(11_264, Some(4000)), 4000);
+        assert_eq!(slot(11_264, Some(100)), 1536);
+        assert_eq!(slot(4096, None), 1536);
+        assert_eq!(slot(1024, None), 1024);
     }
     #[test]
     fn a_configuration_of_an_older_version_loads_and_names_what_it_ignores() {
-        let text = "cpu_capacity = 7\nmemory_capacity_mib = 9216\nmax_builds = 2\nlegacy = []\npressure_recovery_samples = 3\n";
+        let text = "cpu_capacity = 7\nmemory_capacity_mib = 9216\nmax_builds = 2\nconstrained_divisor = 4\nswap_thrashing_mib_per_min = 64\nlegacy = []\n";
         let config = Config::parse(text, 9216, Path::new("config.toml")).unwrap();
         assert_eq!(config.cpu_capacity, 7);
         assert_eq!(
             config.unknown_settings().unwrap(),
-            "unknown settings ignored: legacy, pressure_recovery_samples"
+            "unknown settings ignored: constrained_divisor, legacy, max_builds, swap_thrashing_mib_per_min"
         );
         let saved = toml::to_string_pretty(&config).unwrap();
         let rewritten = Config::parse(&saved, 9216, Path::new("config.toml")).unwrap();
@@ -387,7 +317,7 @@ mod tests {
         }
     }
     #[test]
-    fn unsafe_backend_names_and_zero_share_configurations_are_rejected() {
+    fn relative_backend_paths_are_rejected() {
         assert!(
             Config {
                 backend: "bazel".into(),
@@ -399,25 +329,6 @@ mod tests {
         assert!(
             Config {
                 bazel_backend: Some("bazel".into()),
-                ..Config::default()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            Config {
-                max_builds: usize::MAX,
-                ..Config::default()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            Config {
-                cpu_capacity: 2048,
-                memory_capacity_mib: 1024,
-                action_memory_mib: Some(512),
-                max_builds: 1025,
                 ..Config::default()
             }
             .validate()

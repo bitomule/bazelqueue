@@ -164,26 +164,20 @@ pub fn compressible_pages(vm: VmPages) -> u64 {
 #[serde(rename_all = "snake_case")]
 pub enum Limit {
     MemoryUnavailable,
-    SwapUnavailable,
     DiskUnavailable,
     DiskCritical,
     DiskLow,
-    Swapping,
     PressureCritical,
-    CpuOverload,
 }
 
 impl Limit {
     pub fn reason(self) -> &'static str {
         match self {
             Self::MemoryUnavailable => "memory sample unavailable",
-            Self::SwapUnavailable => "swap sample unavailable",
             Self::DiskUnavailable => "disk sample unavailable",
             Self::DiskCritical => "disk almost full",
             Self::DiskLow => "low disk space",
-            Self::Swapping => "macOS is swapping",
             Self::PressureCritical => "memory pressure (critical)",
-            Self::CpuOverload => "CPU overload",
         }
     }
 
@@ -196,8 +190,7 @@ impl Limit {
 
     pub fn mode(self) -> Pressure {
         match self {
-            Self::CpuOverload => Pressure::Overloaded,
-            Self::DiskLow | Self::Swapping | Self::PressureCritical => Pressure::Constrained,
+            Self::DiskLow | Self::PressureCritical => Pressure::Alone,
             _ => Pressure::Held,
         }
     }
@@ -226,12 +219,11 @@ pub struct Signals {
     pub reason: Option<String>,
 }
 
-/// Long enough that the pauses between macOS's swap bursts do not read as recovery.
 const SWAP_WINDOW_MS: u64 = 60_000;
 const SENSOR_REUSE_MS: u64 = 5000;
 
-/// Readings of one swap sensor over the window. A rate needs two readings in it, and
-/// always spreads over the whole window: a burst just after start is not a sustained rate.
+/// Readings of one swap sensor over the window, for `status`. A rate needs two readings in
+/// it, and always spreads over the whole window.
 #[derive(Default)]
 struct SwapWindow(std::collections::VecDeque<(u64, u64)>);
 
@@ -272,10 +264,6 @@ pub struct Monitor {
     swap_out: SwapWindow,
     swap_used: SwapWindow,
     memory_at: Option<u64>,
-    swap_at: Option<u64>,
-    overloaded: bool,
-    swapping: bool,
-    swap_growing: bool,
     pub signals: Signals,
 }
 
@@ -288,21 +276,6 @@ impl Monitor {
             .swap_out
             .push_counter(sample.at_ms, sample.swap_out_bytes);
         let growth = self.swap_used.push(sample.at_ms, sample.swap_used_mib);
-        let threshold = config.swap_thrashing_mib_per_min as f64;
-        if let Some(rate) = growth {
-            self.swap_growing = rate > threshold;
-        }
-        if [output, growth]
-            .iter()
-            .flatten()
-            .any(|rate| *rate > threshold)
-        {
-            self.swapping = true;
-            self.swap_at = Some(sample.at_ms);
-        } else if output.is_some() && growth.is_some() {
-            self.swapping = false;
-            self.swap_at = Some(sample.at_ms);
-        }
         if sample.available_mib.is_some() {
             self.memory_at = Some(sample.at_ms);
         } else if self
@@ -317,28 +290,12 @@ impl Monitor {
         if sample.pressure.is_none() {
             sample.pressure = self.signals.sample.pressure;
         }
-        if let Some(load) = sample.load_per_cpu.filter(|load| load.is_finite()) {
-            if load > 4.0 {
-                self.overloaded = true;
-            } else if load < 3.0 {
-                self.overloaded = false;
-            }
-        }
-        let swap_known = self
-            .swap_at
-            .is_some_and(|at| sample.at_ms.saturating_sub(at) <= SENSOR_REUSE_MS);
         let limit = if sample.available_mib.is_none() || sample.pressure.is_none() {
             Some(Limit::MemoryUnavailable)
-        } else if !swap_known {
-            Some(Limit::SwapUnavailable)
         } else if let Some(limit) = disk_limit(sample.disk_free_mib, config) {
             Some(limit)
         } else if sample.memory_pressure() == Some(MemoryPressure::Critical) {
             Some(Limit::PressureCritical)
-        } else if self.swapping {
-            Some(Limit::Swapping)
-        } else if self.overloaded {
-            Some(Limit::CpuOverload)
         } else {
             None
         };
@@ -354,11 +311,6 @@ impl Monitor {
 
     pub fn mode(&self) -> Pressure {
         self.signals.limit.map_or(Pressure::Normal, Limit::mode)
-    }
-
-    /// Steady swap-out with flat occupancy is macOS trading old pages; growth is new demand.
-    pub fn swap_growing(&self) -> bool {
-        self.swap_growing
     }
 
     pub fn headroom(&self, config: &Config) -> u64 {
@@ -465,7 +417,6 @@ mod tests {
                 workspace: workspace.into(),
                 fast_lane: true,
                 predicted_cheap: false,
-                predicted_wall_ms: None,
                 priority: Default::default(),
             },
             state: "finished".into(),
@@ -526,7 +477,7 @@ mod tests {
         monitor
     }
     #[test]
-    fn warning_alone_limits_nothing_and_critical_reduces_until_the_next_safe_sample() {
+    fn warning_alone_limits_nothing_and_critical_does_until_the_next_safe_sample() {
         let config = Config::default();
         let mut monitor = settled(&config, 1);
         assert_eq!(monitor.mode(), Pressure::Normal);
@@ -535,7 +486,7 @@ mod tests {
         assert_eq!(monitor.mode(), Pressure::Normal);
         monitor.update(sample(3000, 4, 0), &config);
         assert_eq!(monitor.signals.limit, Some(Limit::PressureCritical));
-        assert_eq!(monitor.mode(), Pressure::Constrained);
+        assert_eq!(monitor.mode(), Pressure::Alone);
         monitor.update(sample(4000, 1, 0), &config);
         assert_eq!(monitor.mode(), Pressure::Normal);
     }
@@ -651,162 +602,17 @@ mod tests {
         assert_eq!(monitor.headroom(&config), before);
     }
     #[test]
-    fn the_measured_swap_growth_reduces_admission_until_it_stops() {
-        let config = Config::default();
-        let measured = |at_ms, used| Sample {
-            available_mib: Some(6819),
-            swap_used_mib: Some(used),
-            ..sample(at_ms, 2, 0)
-        };
-        let mut monitor = Monitor::default();
-        for second in 0..=60 {
-            monitor.update(measured(second * 1000, 9000 + second * 17), &config);
-        }
-        assert_eq!(monitor.signals.limit, Some(Limit::Swapping));
-        assert_eq!(monitor.mode(), Pressure::Constrained);
-        assert_eq!(monitor.signals.swap_growth_mib_per_min, Some(1020.0));
-        assert!(monitor.swap_growing());
-        let plateau = 9000 + 60 * 17;
-        monitor.update(measured(91_000, plateau), &config);
-        assert_eq!(monitor.signals.limit, Some(Limit::Swapping));
-        monitor.update(measured(121_000, plateau), &config);
-        assert_eq!(monitor.signals.limit, None);
-        monitor.update(
-            Sample {
-                swap_used_mib: Some(plateau),
-                ..sample(122_000, 1, 0)
-            },
-            &config,
-        );
-        assert_eq!(monitor.mode(), Pressure::Normal);
-    }
-    #[test]
-    fn a_small_burst_right_after_start_is_not_sustained_swapping() {
-        let config = Config::default();
-        let mut monitor = settled(&config, 1);
-        let mut next = sample(2000, 1, 0);
-        next.swap_out_bytes = Some(20 * 1_048_576);
-        monitor.update(next, &config);
-        assert_eq!(monitor.mode(), Pressure::Normal);
-    }
-    #[test]
-    fn swap_writes_reduce_admission_even_while_occupancy_stays_flat() {
-        let config = Config::default();
-        let mut monitor = settled(&config, 1);
-        let mut next = sample(61_000, 1, 0);
-        next.swap_out_bytes = Some(65 * 1_048_576);
-        monitor.update(next, &config);
-        assert_eq!(monitor.signals.limit, Some(Limit::Swapping));
-        assert!(!monitor.swap_growing());
-    }
-    #[test]
-    fn a_pause_between_swap_bursts_is_not_recovery() {
-        let config = Config::default();
-        let mut monitor = settled(&config, 1);
-        let burst = 200 * 1_048_576;
-        let mut next = sample(2000, 1, 0);
-        next.swap_out_bytes = Some(burst);
-        monitor.update(next.clone(), &config);
-        assert_eq!(monitor.mode(), Pressure::Constrained);
-        next.at_ms = 30_000;
-        monitor.update(next.clone(), &config);
-        assert_eq!(monitor.mode(), Pressure::Constrained);
-        next.at_ms = 63_000;
-        monitor.update(next, &config);
-        assert_eq!(monitor.mode(), Pressure::Normal);
-    }
-    #[test]
-    fn old_swap_and_swap_in_alone_do_not_slow_builds_down() {
-        let config = Config::default();
-        let mut monitor = Monitor::default();
-        for second in 0..5 {
-            monitor.update(
-                Sample {
-                    swap_used_mib: Some(9592),
-                    swap_in_bytes: Some(second * 500 * 1_048_576),
-                    swap_out_bytes: Some(0),
-                    ..sample(second * 1000, 1, 0)
-                },
-                &config,
-            );
-        }
-        assert_eq!(monitor.mode(), Pressure::Normal);
-    }
-    #[test]
-    fn critical_pressure_outranks_swapping() {
+    fn an_almost_full_disk_stops_the_queue_even_at_critical_pressure() {
         let config = Config::default();
         let mut monitor = settled(&config, 1);
         let mut next = sample(2000, 4, 0);
-        next.swap_out_bytes = Some(200 * 1_048_576);
-        monitor.update(next.clone(), &config);
-        assert_eq!(monitor.signals.limit, Some(Limit::PressureCritical));
-        next.at_ms = 3000;
-        next.pressure = Some(2);
-        monitor.update(next, &config);
-        assert_eq!(monitor.signals.limit, Some(Limit::Swapping));
-    }
-    #[test]
-    fn exact_threshold_is_not_swapping() {
-        let config = Config::default();
-        let mut monitor = settled(&config, 1);
-        let mut next = sample(61_000, 1, 0);
-        next.swap_out_bytes = Some(64 * 1_048_576);
-        monitor.update(next, &config);
-        assert_eq!(monitor.mode(), Pressure::Normal);
-    }
-    #[test]
-    fn swap_that_cannot_be_measured_holds_admission() {
-        let config = Config::default();
-        let mut monitor = Monitor::default();
-        monitor.update(sample(0, 1, 0), &config);
-        assert_eq!(monitor.signals.limit, Some(Limit::SwapUnavailable));
-        monitor.update(sample(1000, 1, 0), &config);
-        assert_eq!(monitor.mode(), Pressure::Normal);
-        let mute = |at_ms| Sample {
-            swap_in_bytes: None,
-            swap_out_bytes: None,
-            swap_used_mib: None,
-            ..sample(at_ms, 1, 0)
-        };
-        monitor.update(mute(6000), &config);
-        assert_eq!(monitor.mode(), Pressure::Normal);
-        monitor.update(mute(6001), &config);
-        assert_eq!(monitor.signals.limit, Some(Limit::SwapUnavailable));
-        assert_eq!(monitor.mode(), Pressure::Held);
-    }
-    #[test]
-    fn a_swap_sensor_lost_while_swapping_holds_rather_than_reduces() {
-        let config = Config::default();
-        let mut monitor = settled(&config, 1);
-        let mut next = sample(2000, 1, 0);
-        next.swap_out_bytes = Some(200 * 1_048_576);
-        monitor.update(next, &config);
-        assert_eq!(monitor.signals.limit, Some(Limit::Swapping));
-        monitor.update(
-            Sample {
-                swap_in_bytes: None,
-                swap_out_bytes: None,
-                swap_used_mib: None,
-                ..sample(7001, 1, 0)
-            },
-            &config,
-        );
-        assert_eq!(monitor.signals.limit, Some(Limit::SwapUnavailable));
-        assert_eq!(monitor.mode(), Pressure::Held);
-    }
-    #[test]
-    fn an_almost_full_disk_stops_the_queue_even_while_macos_swaps() {
-        let config = Config::default();
-        let mut monitor = settled(&config, 1);
-        let mut next = sample(2000, 1, 0);
-        next.swap_out_bytes = Some(200 * 1_048_576);
         next.disk_free_mib = Some(config.disk_safety_mib / 2 - 1);
         monitor.update(next, &config);
         assert_eq!(monitor.signals.limit, Some(Limit::DiskCritical));
         assert_eq!(monitor.mode(), Pressure::Held);
     }
     #[test]
-    fn low_disk_reduces_an_almost_full_or_unknown_one_holds() {
+    fn low_disk_leaves_one_build_alone_and_an_almost_full_or_unknown_one_holds() {
         let config = Config::default();
         let mut monitor = settled(&config, 1);
         let disk = |at_ms, free| Sample {
@@ -815,7 +621,7 @@ mod tests {
         };
         monitor.update(disk(2000, Some(config.disk_safety_mib - 1)), &config);
         assert_eq!(monitor.signals.limit, Some(Limit::DiskLow));
-        assert_eq!(monitor.mode(), Pressure::Constrained);
+        assert_eq!(monitor.mode(), Pressure::Alone);
         monitor.update(disk(2500, Some(config.disk_safety_mib / 2)), &config);
         assert_eq!(monitor.signals.limit, Some(Limit::DiskLow));
         monitor.update(disk(2600, Some(config.disk_safety_mib / 2 - 1)), &config);
@@ -836,7 +642,52 @@ mod tests {
         assert_eq!(json["reason"], "memory pressure (critical)");
     }
     #[test]
-    fn missing_memory_expires_and_cpu_recovers_without_a_timer() {
+    fn a_busy_mac_that_swaps_without_running_short_limits_nothing() {
+        let config = Config::default();
+        let mut monitor = settled(&config, 1);
+        for second in 1..=120 {
+            monitor.update(
+                Sample {
+                    load_per_cpu: Some(7.8),
+                    cpu_busy_percent: Some(100.0),
+                    swap_used_mib: Some(second * 30),
+                    swap_out_bytes: Some(second * 30 * 1_048_576),
+                    ..sample(1000 + second * 1000, 1, 0)
+                },
+                &config,
+            );
+        }
+        assert_eq!(monitor.signals.swap_out_mib_per_min, Some(1800.0));
+        assert_eq!(monitor.signals.swap_growth_mib_per_min, Some(1800.0));
+        assert_eq!(monitor.signals.limit, None);
+        assert_eq!(monitor.headroom(&config), 4976);
+    }
+    #[test]
+    fn a_swap_sensor_without_data_holds_nothing() {
+        let config = Config::default();
+        let mut monitor = Monitor::default();
+        monitor.update(
+            Sample {
+                swap_in_bytes: None,
+                swap_out_bytes: None,
+                swap_used_mib: None,
+                ..sample(0, 1, 0)
+            },
+            &config,
+        );
+        assert_eq!(monitor.mode(), Pressure::Normal);
+    }
+    #[test]
+    fn a_swap_counter_that_restarts_has_no_rate() {
+        let config = Config::default();
+        let mut monitor = settled(&config, 1);
+        monitor.update(sample(2000, 1, 100 * 1_048_576), &config);
+        assert_eq!(monitor.signals.swap_out_mib_per_min, Some(100.0));
+        monitor.update(sample(3000, 1, 0), &config);
+        assert_eq!(monitor.signals.swap_out_mib_per_min, None);
+    }
+    #[test]
+    fn missing_memory_expires_and_the_next_reading_recovers() {
         let config = Config::default();
         let mut monitor = settled(&config, 2);
         let missing = |at_ms| Sample {
@@ -847,35 +698,11 @@ mod tests {
         monitor.update(missing(6000), &config);
         assert_eq!(monitor.mode(), Pressure::Normal);
         monitor.update(missing(6001), &config);
+        assert_eq!(monitor.signals.limit, Some(Limit::MemoryUnavailable));
         assert_eq!(monitor.mode(), Pressure::Held);
-        let mut next = sample(7000, 1, 0);
-        next.load_per_cpu = Some(4.1);
-        monitor.update(next.clone(), &config);
-        assert_eq!(monitor.mode(), Pressure::Overloaded);
-        next.at_ms = 8000;
-        next.load_per_cpu = Some(2.9);
-        monitor.update(next, &config);
+        monitor.update(sample(7000, 1, 0), &config);
         assert_eq!(monitor.mode(), Pressure::Normal);
         assert_eq!(monitor.headroom(&config), 4976);
-    }
-    #[test]
-    fn known_swapping_needs_valid_readings_to_recover() {
-        let config = Config::default();
-        for invalid in [
-            Sample {
-                at_ms: 2000,
-                ..Sample::default()
-            },
-            sample(1000, 1, 100 * 1_048_576),
-            sample(2000, 1, 0),
-        ] {
-            let mut monitor = Monitor::default();
-            monitor.update(sample(0, 1, 0), &config);
-            monitor.update(sample(1000, 1, 100 * 1_048_576), &config);
-            assert_eq!(monitor.signals.limit, Some(Limit::Swapping));
-            monitor.update(invalid, &config);
-            assert_ne!(monitor.mode(), Pressure::Normal);
-        }
     }
     #[test]
     fn stale_available_memory_keeps_its_original_residency_snapshot() {

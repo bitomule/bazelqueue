@@ -4,10 +4,9 @@
 
 [Bazel's resource flags](https://bazel.build/versions/9.2.0/reference/command-line-reference)
 limit actions within a server. HOST_CPUS/HOST_RAM describe the host, not a share
-coordinated between independent servers. Keep one global ledger and pass each
-server numeric `--local_resources` shares. Keep `--jobs=64` separate so cache
-checks do not wait behind local CPU limits. Experimental load-scheduling flags
-are not a substitute for coordinating invocations.
+coordinated between independent servers. Each server gets all the configured CPUs and
+macOS shares them ([why](#admission-by-the-memory-the-mac-has-now-2-january-2027)). Keep `--jobs=64` separate so cache
+checks do not wait behind local CPU limits.
 
 [Ninja pools and GNU jobserver support](https://ninja-build.org/manual.html)
 illustrate sharing finite tokens. Take that principle, without introducing
@@ -17,16 +16,19 @@ before starting work. Take the check, reject its suspension and kill/requeue
 behavior: executing Bazel transactions retain reservations and foreground semantics.
 [Buildkite queues](https://buildkite.com/docs/agent/queues) route work to agents;
 its [capacity limits](https://buildkite.com/docs/platform/limits) sum machine CPU
-shapes. Take summed reservations, not one fixed agent slot per local build.
+shapes. Take measured memory, not one fixed agent slot per local build.
 
 Alondra #1330, commit `0fd2d0f1837cb940ced1e4561fe933f198e23a20`, uses native
 memory percentage, swap-out deltas, anticipated memory growth and CPU overload.
-Take those sensors and pending growth. Discard its 60-second memory window,
+Take the sensors and pending growth. Discard its 60-second memory window,
 20%/30% free-memory floors and three-minute warning admission interval: those
-protect agent sessions rather than maximizing build throughput. Like that
-policy, bazelqueue now reacts to swap-out and swap growth; the
-[November measurement](#disk-filled-with-swap-6-november-2026) explains why.
-Swap occupancy that no longer grows and compressor size remain diagnostic.
+protect agent sessions rather than maximizing build throughput. Swap, CPU load and
+compressor size are diagnostic since
+[January](#admission-by-the-memory-the-mac-has-now-2-january-2027).
+
+The dated sections below record what was measured and decided that day. The limits for swap
+and CPU load, `max_builds` and one large build at a time, which some of them introduce, are
+gone.
 
 ## Disk filled with swap, 6 November 2026
 
@@ -131,20 +133,7 @@ It does not establish causal performance for arbitrary Swift/Rust builds,
 prove that parallel invocations always improve makespan, or separate the CPU
 effect from the smaller memory budget. Other applications were active.
 
-Reproduce with the **baseline** feature binary, whose pressure input selects
-both profiles:
-
-```sh
-cargo build --locked --features test-fixtures --bins
-python3 tests/pressure_benchmark.py --binary target/debug/bazelqueue \
-  --bazel /absolute/path/to/bazel-8.4.2 \
-  --output-directory .scratch/pressure-experiment
-```
-
-Use a new output directory. It retains results.json with raw native samples,
-profiles, logs and queue state. The benchmark shuts down only its own coordinator
-and isolated Bazel server. A relative queue path avoids Unix socket path limits
-inside long task worktree paths.
+The script and the reduced profile it compared went with that profile.
 
 ## Fast-lane measurement, 5 November 2026
 
@@ -406,3 +395,71 @@ the rest waited for them too.
 A reservation cannot stop a build from growing; it only decides when it starts. So a large
 build now starts with a slot of a quarter of the capacity, 2816 MiB here, one at a time.
 Three of them together could reach 27 GiB on this 18 GiB Mac, which is why the second waits.
+
+## Admission by the memory the Mac has now, 2 January 2027
+
+Host: M3 Pro, 11 CPUs, 18 GiB RAM, v0.1.24, 9 CPU / 11264 MiB. In 86 hours of accumulated
+waiting, 37 % was "macOS is swapping" or reduced admission, while the Mac stayed usable.
+One question replaces the one-large-build rule, the CPU load and swap limits, and the sum
+against a configured total: does the Mac have room now for what this build needs to start?
+
+**CPU load does not say whether the Mac is usable.** 142 readings of how late a
+sleep woke and how long starting a process took, with builds running:
+
+| Load average | Late wake-up, median / worst | Process start, median / worst |
+|---|---|---|
+| 0–22 | 2.6 / 5.1 ms | 4.4 / 18.7 ms |
+| 22–44 | 3.3 / 5.6 ms | 5.7 / 57 ms |
+| 44–66 (the old limit started at 44) | 2.5 / 5.4 ms | 5.4 / 23.6 ms |
+| above 66 | 3.0 / 5.1 ms | 6.8 / 60.2 ms |
+
+**Swap is late news.** An hour of readings every 10 seconds (347) had three real bursts of
+swap-out, without the pages macOS moves between its files. Before each of them the room
+left after the margin was 1340, 2331 and 1346 MiB: below a 2816 MiB slot, so memory alone
+already stopped the next slot. After them it was 5200 to 6100 MiB, and that is when the old limit held
+the queue: its 18 readings had 5881 MiB of room at the median.
+
+**A build whose server Bazel replaced was measured as empty.** A queued build is prepared
+against one Bazel server. That server can leave while the build waits, and Bazel starts
+another that the queue did not know. One such build was measured at 4 MiB for its whole run while its
+server held up to 9010 MiB, so its 2816 MiB stayed promised on top of what was already out
+of free memory. The queue now follows `server/server.pid.txt` of the output base, after
+checking the process's arguments.
+
+**What would have started.** 145 readings of the live queue in 25 minutes, every one with builds
+waiting, given to this scheduler. Each reading stands alone: it does not include the memory
+the extra build would use, nor what happens next.
+
+| | Readings where another build starts | Builds running, mean |
+|---|---|---|
+| v0.1.24 | | 2.90 |
+| New rule, replaced server not followed | 3 of 145 | 2.92 |
+| New rule | 136 of 145 | 3.86 |
+
+Two builds account for the replaced servers, so that share will differ on other days.
+
+**Bazel's own load scheduling does not work on macOS.** `--experimental_cpu_load_scheduling`
+starts an action when the measured CPU has room. macOS repeats its CPU counters when they are read more often
+than about once a second, and Bazel reads them for every action. Forty-four sleeping
+actions, `--jobs=64`, isolated workspace:
+
+| Bazel | Flags | Result |
+|---|---|---|
+| 8.4.2 | `cpu=1000` | 44 at once, 20.8 s |
+| 8.4.2 | `cpu=1000` and the flag | 1 to 3 at once; 5 of 44 done in 60 s, with CPU to spare |
+| 8.4.2 | `cpu=11` and the flag, Mac at 100 % CPU | One at a time |
+| 9.2.0 | `cpu=1000`, with and without the flag | 44 at once, 20.6 and 20.5 s |
+| 9.2.0 | `cpu=11` and the flag, Mac at 100 % CPU | 11, then 22, then 33 at once: the load is ignored |
+
+The Java runtime in 8.4.2 turns the repeated counters into no reading, and that refuses
+every action but the first; the one in 9.2.0 turns them into an idle CPU. So every build gets all
+the configured CPUs and macOS divides the time, which also gives a build the whole
+machine when the others end.
+
+**The estimate of what compressing frees stays.** `vm_stat` suggested 3.3 pages stored per
+page occupied, but it counts pages already written to swap. In memory the ratio was 1.83 at
+the median (1.65 to 2.03 from 5 to 95 %), which the limit of 2 fits.
+
+Not proven yet: how memory behaves when several builds each run a full machine of actions.
+A build may plan `action_memory_mib` of actions whatever it needed to start, and it can
+grow after the others were admitted. Admission then stops, but nothing here takes memory back.

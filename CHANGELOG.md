@@ -11,8 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - the search for shells running the script that bazelqueue replaced: such a shell, or a process list that could not be read, no longer holds the queue. The `legacy_draining` wait kind, the `legacy` field of `status --json` and the `track-legacy` request go with it
 - the `legacy` and `pressure_recovery_samples` settings
+- the one-large-build-at-a-time rule, the holds for CPU load and swap, and the reduced admission they used, with the `large_build`, `cpu_overload`, `reduced_admission` and `does_not_fit` wait kinds and the `constrained` field of `status --json`
+- the `max_builds`, `swap_thrashing_mib_per_min` and `constrained_divisor` settings. A configuration with `max_builds = 1` no longer runs builds one at a time
 
 ### Changed
+
+- a build starts when the Mac has free memory for it now: its usual peak, at most a memory slot. The rule is the same for every build, and any number run at once while there is room
+- every build may use all the configured CPUs, shared by macOS, instead of a part fixed when it starts
+- `memory_slot_mib = 0` means the default slot
+
+### Fixed
+
+- a build whose Bazel server was replaced while it waited is measured by its new server; its memory was counted as not used yet, which kept other builds waiting
 
 - unknown settings in `config.toml` are ignored and named by `doctor`, `config show` and `setup` instead of stopping every command
 

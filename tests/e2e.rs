@@ -81,6 +81,8 @@ impl Harness {
         let state = root.path().join("state");
         fs::create_dir(&state).unwrap();
         fs::write(state.join("pressure"), "1").unwrap();
+        // The pressure fixture leaves all of it free, so `parallel` slots fit at once.
+        let memory = 4096.max(1536 * parallel as u64);
         let paths = Paths {
             root: state.clone(),
             config: state.join("config.toml"),
@@ -90,9 +92,9 @@ impl Harness {
         Config {
             backend: PathBuf::from(env!("CARGO_BIN_EXE_fixture-backend")),
             cpu_capacity: 8,
-            memory_capacity_mib: 4096,
+            memory_capacity_mib: memory,
             action_memory_mib: Some(2048),
-            max_builds: parallel,
+            memory_slot_mib: Some(memory / parallel as u64),
             ..Config::default()
         }
         .save(&paths)
@@ -403,14 +405,11 @@ fn parallel_admission_never_exceeds_capacity() {
     let mut b = Harness::accepted(&second);
     let third = harness.spawn_hold("c");
     let snapshot = harness.wait(|s| s.jobs.iter().filter(|job| job.state == "queued").count() == 1);
-    assert_eq!(
+    assert!(
         snapshot
             .jobs
             .iter()
-            .filter(|job| job.holds_capacity())
-            .map(|job| job.request.budget.cpu)
-            .sum::<u32>(),
-        8
+            .all(|job| (job.request.budget.cpu, job.request.budget.memory_mib) == (8, 2048))
     );
     a.write_all(b"F").unwrap();
     let mut c = Harness::accepted(&third);
@@ -784,8 +783,10 @@ fn status_json_tells_each_queued_job_its_position_reason_and_entry_time() {
     for (index, job) in queued.iter().enumerate() {
         assert_eq!(job["wait"]["position"], index + 1);
         assert_eq!(job["wait"]["kind"], "waiting_for_memory");
-        assert_eq!(job["wait"]["reason"], "waiting for free memory");
-        assert!(!job["wait"]["reason"].as_str().unwrap().is_empty());
+        assert_eq!(
+            job["wait"]["reason"],
+            "needs 4096 MiB of free memory to start"
+        );
         assert!(job["queued_at_ms"].as_u64().unwrap() >= before);
     }
     assert!(queued[0]["queued_at_ms"].as_u64() <= queued[1]["queued_at_ms"].as_u64());
@@ -800,35 +801,24 @@ fn status_json_tells_each_queued_job_its_position_reason_and_entry_time() {
 }
 
 #[test]
-fn cpu_overload_keeps_the_queue_moving_at_half_size() {
+fn a_loaded_mac_that_swaps_keeps_starting_builds_while_their_memory_is_free() {
     let mut harness = Harness::new(2);
     let sensor = harness.paths.root.join("resources.json");
-    let write = |load: f64, at_ms: u64| {
-        let sample = serde_json::json!({"at_ms":at_ms,"pressure":1,"total_mib":18432,"available_mib":12000,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":0,"disk_free_mib":1048576,"load_per_cpu":load});
+    let write = |out_mib: u64, at_ms: u64| {
+        let sample = serde_json::json!({"at_ms":at_ms,"pressure":2,"total_mib":18432,"available_mib":12000,"swap_in_bytes":0,"swap_out_bytes":out_mib * 1_048_576,"swap_used_mib":out_mib,"disk_free_mib":1048576,"load_per_cpu":7.8});
         platform::atomic_write(&sensor, &serde_json::to_vec(&sample).unwrap()).unwrap()
     };
-    let limit = |s: &Snapshot| s.resources.as_ref().and_then(|r| r.limit);
-    write(5.0, 100_000);
-    harness.wait(|s| {
-        s.resources
-            .as_ref()
-            .is_some_and(|r| r.sample.load_per_cpu == Some(5.0))
-    });
-    write(5.0, 101_000);
-    harness.wait(|s| {
-        limit(s) == Some(Limit::CpuOverload)
-            && !s.held
-            && s.constrained.as_ref().is_some_and(|budget| budget.cpu == 4)
-    });
+    let used = |s: &Snapshot| s.resources.as_ref().and_then(|r| r.sample.swap_used_mib);
+    write(0, 100_000);
+    harness.wait(|s| s.pressure == "warning");
+    write(1024, 101_000);
+    harness.wait(|s| used(s) == Some(1024));
     let first = harness.spawn_hold("first");
     let mut running = Harness::accepted(&first);
     let second = harness.spawn_hold("second");
-    let before = harness.wait(|s| s.jobs.iter().any(|job| job.state == "queued"));
-    let granted = before.jobs.iter().find(|job| job.state == "running");
-    assert_eq!(granted.unwrap().request.budget.cpu, 4);
-    assert!(second.accept().is_err());
-    write(2.0, 102_000);
     let mut parallel = Harness::accepted(&second);
+    let snapshot = harness.wait(|s| used(s) == Some(1024));
+    assert_eq!(snapshot.resources.unwrap().limit, None);
     running.write_all(b"F").unwrap();
     parallel.write_all(b"F").unwrap();
 }
@@ -837,7 +827,7 @@ fn cpu_overload_keeps_the_queue_moving_at_half_size() {
 fn warning_alone_lets_builds_run_side_by_side() {
     let mut harness = Harness::new(2);
     fs::write(harness.paths.root.join("pressure"), "2").unwrap();
-    harness.wait(|s| s.pressure == "warning" && !s.held && s.constrained.is_none());
+    harness.wait(|s| s.pressure == "warning" && !s.held);
     let first = harness.spawn_hold("first");
     let second = harness.spawn_hold("second");
     let mut running = Harness::accepted(&first);
@@ -847,10 +837,11 @@ fn warning_alone_lets_builds_run_side_by_side() {
 }
 
 #[test]
-fn critical_pressure_reduces_new_work_and_normal_recovers_without_changing_a_grant() {
+fn critical_pressure_starts_nothing_beside_a_build_until_it_ends() {
     let mut harness = Harness::new(2);
+    let limit = |s: &Snapshot| s.resources.as_ref().and_then(|r| r.limit);
     fs::write(harness.paths.root.join("pressure"), "4").unwrap();
-    harness.wait(|s| s.pressure == "critical" && s.constrained.is_some());
+    harness.wait(|s| limit(s) == Some(Limit::PressureCritical));
     let first = harness.spawn_hold("first");
     let mut running = Harness::accepted(&first);
     let second = harness.spawn_hold("second");
@@ -863,70 +854,18 @@ fn critical_pressure_reduces_new_work_and_normal_recovers_without_changing_a_gra
         .request
         .budget
         .clone();
-    assert_eq!((granted.cpu, granted.memory_mib), (2, 1024));
+    assert_eq!((granted.cpu, granted.memory_mib), (8, 2048));
     assert!(second.accept().is_err());
     fs::write(harness.paths.root.join("pressure"), "1").unwrap();
     let mut parallel = Harness::accepted(&second);
     let after = harness.wait(|s| s.jobs.iter().filter(|job| job.state == "running").count() == 2);
-    assert!(after.constrained.is_none());
+    assert_eq!(limit(&after), None);
     assert!(
         after
             .jobs
             .iter()
             .any(|job| job.state == "running" && job.request.budget == granted)
     );
-    running.write_all(b"F").unwrap();
-    parallel.write_all(b"F").unwrap();
-}
-
-#[test]
-fn growing_swap_lets_one_reduced_build_start_and_keeps_the_next_waiting() {
-    let mut harness = Harness::new(2);
-    let sensor = harness.paths.root.join("resources.json");
-    let sample = |used: u64, at_ms: u64| serde_json::json!({"at_ms":at_ms,"pressure":2,"total_mib":18432,"available_mib":6819,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":used,"disk_free_mib":1048576});
-    let write = |used, at_ms| {
-        platform::atomic_write(&sensor, &serde_json::to_vec(&sample(used, at_ms)).unwrap()).unwrap()
-    };
-    write(0, 100_000);
-    harness.wait(|s| s.pressure == "warning");
-    write(0, 101_000);
-    let limit = |s: &Snapshot| s.resources.as_ref().and_then(|r| r.limit);
-    harness.wait(|s| s.pressure == "warning" && limit(s).is_none());
-    write(1024, 102_000);
-    harness.wait(|s| limit(s) == Some(Limit::Swapping) && !s.held && s.constrained.is_some());
-    let first = harness.spawn_hold("first");
-    let mut running = Harness::accepted(&first);
-    let waits = harness.spawn_hold("waits");
-    harness.wait(|s| s.jobs.iter().any(|job| job.state == "queued"));
-    assert!(waits.accept().is_err());
-    // Virtual time moves only once the wait has been observed.
-    write(1024, 162_000);
-    let mut parallel = Harness::accepted(&waits);
-    harness.wait(|s| limit(s).is_none());
-    running.write_all(b"F").unwrap();
-    parallel.write_all(b"F").unwrap();
-}
-
-#[test]
-fn steady_swapping_lets_a_second_build_start_when_its_memory_is_free() {
-    let mut harness = Harness::new(2);
-    let sensor = harness.paths.root.join("resources.json");
-    let write = |out_mib: u64, at_ms: u64| {
-        let sample = serde_json::json!({"at_ms":at_ms,"pressure":2,"total_mib":18432,"available_mib":12000,"swap_in_bytes":0,"swap_out_bytes":out_mib * 1_048_576,"swap_used_mib":29000,"disk_free_mib":1048576});
-        platform::atomic_write(&sensor, &serde_json::to_vec(&sample).unwrap()).unwrap()
-    };
-    let limit = |s: &Snapshot| s.resources.as_ref().and_then(|r| r.limit);
-    write(0, 100_000);
-    harness.wait(|s| s.pressure == "warning");
-    write(0, 101_000);
-    harness.wait(|s| s.pressure == "warning" && limit(s).is_none());
-    write(1024, 102_000);
-    harness.wait(|s| limit(s) == Some(Limit::Swapping) && s.constrained.is_some());
-    let first = harness.spawn_hold("first");
-    let mut running = Harness::accepted(&first);
-    let second = harness.spawn_hold("second");
-    let mut parallel = Harness::accepted(&second);
-    harness.wait(|s| limit(s) == Some(Limit::Swapping));
     running.write_all(b"F").unwrap();
     parallel.write_all(b"F").unwrap();
 }
@@ -952,11 +891,7 @@ fn low_disk_lets_one_build_start_and_keeps_the_next_waiting() {
     let sensor = harness.paths.root.join("resources.json");
     let sample = |free: u64| serde_json::json!({"pressure":2,"total_mib":18432,"available_mib":12000,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":10210,"disk_free_mib":free});
     platform::atomic_write(&sensor, &serde_json::to_vec(&sample(9060)).unwrap()).unwrap();
-    harness.wait(|s| {
-        s.resources.as_ref().and_then(|r| r.limit) == Some(Limit::DiskLow)
-            && !s.held
-            && s.constrained.is_some()
-    });
+    harness.wait(|s| s.resources.as_ref().and_then(|r| r.limit) == Some(Limit::DiskLow) && !s.held);
     let first = harness.spawn_hold("first");
     let mut running = Harness::accepted(&first);
     let waits = harness.spawn_hold("waits");
@@ -1018,9 +953,73 @@ fn a_build_waits_until_free_and_compressible_memory_hold_a_bazel_server() {
     harness.wait(|s| {
         s.jobs
             .iter()
-            .any(|job| job.state == "queued" && job.request.budget.memory_mib == 1536)
+            .any(|job| job.state == "queued" && job.request.budget.memory_mib == 2048)
     });
     write(reserved + 1024 + 500, 2000);
+    harness.wait(|s| {
+        s.jobs
+            .iter()
+            .any(|job| job.state == "finished" && job.code == Some(0))
+    });
+    running.write_all(b"F").unwrap();
+}
+
+#[test]
+fn memory_of_a_server_bazel_replaced_is_not_promised_a_second_time() {
+    let mut harness = Harness::new(2);
+    let (mut recorded, state) = stalling_server(&mut harness, "busy");
+    emulated_workspace(&harness, "next");
+    let (_client, mut running) = held_build(&mut harness, "busy", &state);
+    recorded.0.kill().unwrap();
+    recorded.0.wait().unwrap();
+    // Short of both slots by less than the 128 MiB the new server already holds.
+    let sample = serde_json::json!({"pressure":1,"total_mib":18432,"available_mib":1024 + 4096 - 100,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":0,"disk_free_mib":1048576});
+    platform::atomic_write(
+        &harness.paths.root.join("resources.json"),
+        &serde_json::to_vec(&sample).unwrap(),
+    )
+    .unwrap();
+    let next = emulated_bazel(&harness, "next", &["build", "//:x"])
+        .spawn()
+        .unwrap();
+    harness.children.push(next);
+    harness.wait(|s| {
+        s.jobs.iter().any(|job| {
+            job.state == "queued"
+                && job.wait.as_ref().is_some_and(|wait| {
+                    wait.kind == bazelqueue::protocol::WaitKind::WaitingForMemory
+                })
+        })
+    });
+
+    let socket = harness.sockets.path().join("server.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let base = state.join("output_base");
+    let replacement = FakeServer(
+        Command::new(env!("CARGO_BIN_EXE_fixture-backend"))
+            .arg("memory-hold")
+            .arg(&socket)
+            .arg(format!(
+                "--workspace_directory={}",
+                harness
+                    .root
+                    .path()
+                    .join("busy")
+                    .canonicalize()
+                    .unwrap()
+                    .display()
+            ))
+            .arg(format!("--output_base={}", base.display()))
+            .spawn()
+            .unwrap(),
+    );
+    let _held = Harness::accepted(&listener);
+    fs::create_dir_all(base.join("server")).unwrap();
+    fs::write(
+        base.join("server/server.pid.txt"),
+        replacement.0.id().to_string(),
+    )
+    .unwrap();
     harness.wait(|s| {
         s.jobs
             .iter()
@@ -1071,7 +1070,7 @@ fn a_build_whose_usual_peak_is_not_free_starts_in_a_memory_slot() {
     config.memory_capacity_mib = 16384;
     config.save(&harness.paths).unwrap();
     let key = estimate_key(&harness, "next");
-    bazelqueue::estimate::record(&harness.paths.root, &key, 1.0, Some(9000)).unwrap();
+    bazelqueue::estimate::record(&harness.paths.root, &key, 9000).unwrap();
     // Margin of 1024 MiB, then 4500 MiB beyond what the running build was promised.
     write(reserved + 1024 + 4500);
     let child = emulated_bazel(&harness, "next", &["build", "//:x"])
@@ -1090,7 +1089,7 @@ fn a_build_whose_usual_peak_is_not_free_starts_in_a_memory_slot() {
         .unwrap();
     let budget = &next.request.budget;
     assert_eq!(budget.estimate.unwrap().memory_mib, 11_250);
-    assert_eq!(budget.memory_mib, 4096);
+    assert_eq!(budget.memory_mib, 2048);
     running.write_all(b"F").unwrap();
 }
 
@@ -1700,7 +1699,7 @@ fn an_up_to_date_build_starts_at_once_while_the_queue_is_full() {
     let mut harness = Harness::new(1);
     fs::write(
         harness.paths.root.join("resources.json"),
-        r#"{"pressure":1,"total_mib":65536,"available_mib":32768,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":0,"disk_free_mib":1048576}"#,
+        r#"{"pressure":1,"total_mib":65536,"available_mib":9000,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":0,"disk_free_mib":1048576}"#,
     )
     .unwrap();
     let busy = emulated_workspace(&harness, "busy");
@@ -1771,8 +1770,10 @@ fn an_up_to_date_build_starts_at_once_while_the_queue_is_full() {
 
     fs::write(fresh.join("check"), "1").unwrap();
     let key = estimate_key(&harness, "fresh");
+    // Too large to start beside the running build.
     for wall in [300.0, 300.0] {
         bazelqueue::estimate::record_wall(&harness.paths.root, &key, wall).unwrap();
+        bazelqueue::estimate::record(&harness.paths.root, &key, 9000).unwrap();
     }
     let mut stale = emulated_bazel(&harness, "fresh", &["build", "//:x"])
         .spawn()
@@ -2133,7 +2134,7 @@ fn native_up_to_date_build_skips_a_full_queue_and_an_edited_one_waits() {
     let mut harness = Harness::new(1);
     fs::write(
         harness.paths.root.join("resources.json"),
-        r#"{"pressure":1,"total_mib":65536,"available_mib":32768,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":0,"disk_free_mib":1048576}"#,
+        r#"{"pressure":1,"total_mib":65536,"available_mib":9000,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":0,"disk_free_mib":1048576}"#,
     )
     .unwrap();
     native_workspace(&harness, "");
@@ -2178,6 +2179,7 @@ fn native_up_to_date_build_skips_a_full_queue_and_an_edited_one_waits() {
     let key = bazelqueue::estimate::key(&invocation, &workspace);
     for wall in [300.0, 300.0] {
         bazelqueue::estimate::record_wall(&harness.paths.root, &key, wall).unwrap();
+        bazelqueue::estimate::record(&harness.paths.root, &key, 9000).unwrap();
     }
     fs::write(
         harness.root.path().join("workspace/BUILD.bazel"),
@@ -3148,7 +3150,7 @@ fn control(harness: &Harness, operation: &str) {
 
 #[test]
 #[ignore = "requires BAZELQUEUE_TEST_BAZEL; real concurrent native actions"]
-fn native_distinct_workspaces_execute_in_parallel_with_bounded_shares() {
+fn native_distinct_workspaces_execute_in_parallel_and_each_may_use_every_cpu() {
     let mut harness = Harness::new(2);
     native_workspace(&harness, "");
     let mut config = Config::load(&harness.paths).unwrap();
@@ -3196,21 +3198,12 @@ fn native_distinct_workspaces_execute_in_parallel_with_bounded_shares() {
     let mut second = Harness::accepted(&listeners[1]);
     let snapshot =
         harness.wait(|s| s.jobs.iter().filter(|job| job.state == "running").count() == 2);
-    assert_eq!(
-        snapshot
-            .jobs
-            .iter()
-            .filter(|job| job.state == "running")
-            .map(|job| job.request.budget.cpu)
-            .sum::<u32>(),
-        7
-    );
     assert!(
         snapshot
             .jobs
             .iter()
             .filter(|job| job.state == "running")
-            .all(|job| !job.request.budget.exclusive)
+            .all(|job| !job.request.budget.exclusive && job.request.budget.cpu == 7)
     );
     first.write_all(b"F").unwrap();
     second.write_all(b"F").unwrap();
@@ -3259,8 +3252,7 @@ fn native_build_with_hooks_runs_beside_another_build() {
         snapshot
             .jobs
             .iter()
-            .filter(|job| job.state == "running")
-            .all(|job| !job.request.budget.exclusive)
+            .any(|job| job.request.command == "build" && !job.request.budget.exclusive)
     );
     build.write_all(b"F").unwrap();
     held.write_all(b"F").unwrap();
@@ -3874,7 +3866,7 @@ fn preflight_hooks_run_one_at_a_time_inside_their_own_reservations() {
         snapshot
             .jobs
             .iter()
-            .filter(|job| job.holds_capacity() && !job.request.budget.exclusive)
+            .filter(|job| job.holds_capacity())
             .count(),
         2
     );
