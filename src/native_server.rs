@@ -80,7 +80,10 @@ fn read_info(base: &str) -> Result<ServerInfo> {
 }
 
 fn server_info(server: &NativeServer) -> Result<ServerInfo> {
-    if !matches!(server.version.as_str(), "8.4.2" | "9.2.0" | "unverified") {
+    if !matches!(
+        server.version.as_str(),
+        "8.4.2" | "9.2.0" | "9.4.0" | "unverified"
+    ) {
         bail!("unsupported native server protocol");
     }
     let info = read_info(&server.output_base)?;
@@ -188,7 +191,7 @@ pub async fn probe(server: &NativeServer) -> NativeState {
 /// Called only after the coordinator has rechecked the orphan, its child,
 /// connection and all other lane owners. Do not target a rediscovered server.
 pub async fn can_retire(server: &NativeServer) -> Result<bool> {
-    if !matches!(server.version.as_str(), "8.4.2" | "9.2.0") {
+    if !matches!(server.version.as_str(), "8.4.2" | "9.2.0" | "9.4.0") {
         return Ok(false);
     }
     if !platform::server_matches(server) {
@@ -263,7 +266,7 @@ pub async fn idle(server: &NativeServer) -> Result<bool> {
             return Ok(base == server.output_base
                 && pid == current.pid
                 && platform::alive(&current)
-                && matches!(release.as_str(), "8.4.2" | "9.2.0"));
+                && matches!(release.as_str(), "8.4.2" | "9.2.0" | "9.4.0"));
         }
     }
     bail!("native server did not finish the probe")
