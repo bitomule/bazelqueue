@@ -262,7 +262,7 @@ fn show(event: Event, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string(&snapshot)?);
     } else {
         println!(
-            "Coordinator {} | bazelqueue {} | pressure {}{} | {} CPU per build | {}",
+            "Coordinator {} | bazelqueue {} | pressure {}{} | up to {} CPU per build | {}",
             snapshot.daemon.pid,
             coordinator::describe_version(&snapshot),
             snapshot.pressure,
@@ -272,6 +272,10 @@ fn show(event: Event, json: bool) -> Result<()> {
                 resources.limit.map(|limit| limit.mode()) == Some(Pressure::Alone)
             }) {
                 " | one build at a time"
+            } else if snapshot.resources.as_ref().is_some_and(|resources| {
+                resources.limit.map(|limit| limit.mode()) == Some(Pressure::Full)
+            }) {
+                " | no more builds for now"
             } else {
                 ""
             },

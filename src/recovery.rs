@@ -199,6 +199,8 @@ mod tests {
                 let capacity = Capacity {
                     pressure,
                     drained: false,
+                    now_ms: 0,
+                    settle_ms: 0,
                     new_memory_mib: 2303,
                     resident_mib: Default::default(),
                     reason: None,

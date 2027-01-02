@@ -258,11 +258,10 @@ ${EDITOR:-vi} ~/.local/state/bazelqueue/config.toml
 
 | Setting | Controls |
 |---|---|
-| `cpu_capacity` | The CPUs each build may use. macOS shares them between builds running at once. Default: all but one. |
-| `memory_capacity_mib` | The memory `action_memory_mib` and `memory_slot_mib` are derived from. It is not a total that running builds share: the Mac's free memory is. |
+| `cpu_capacity` | The most CPUs a build may use. Each one starts with what was idle over the last half minute, and at least a quarter of these. Default: all but one. |
+| `memory_capacity_mib` | The memory `action_memory_mib` is derived from. It is not a total that running builds share: the Mac's free memory is. |
 | `action_memory_mib` | Memory Bazel may plan local actions against. Unset by default: it follows `memory_capacity_mib` (two thirds of it), so lowering the capacity lowers it too. Set by hand, it must fit `memory_capacity_mib`; when it does not, every command and `bazelqueue doctor` name the value to set and the file. A value equal to what older setups wrote for this Mac counts as unset. |
 | `jobs` | The cap on actions Bazel keeps in flight, cache checks included. Default: **64**; `cpu_capacity`, not this, limits what runs locally. |
-| `memory_slot_mib` | The most free memory a build needs to start. Unset by default (or `0`): a quarter of `memory_capacity_mib`, at least 1536 MiB. |
 | `worker_instances` | Worker and multiplex-worker instance caps. |
 | `memory_safety_mib` | Free-memory margin, at least 5% of RAM. Default: **1024 MiB**. |
 | `count_compressible_memory` | Also count what macOS can free by compressing before its warning level, while the volume it swaps to keeps `disk_safety_mib` free. `false` counts free memory alone. Default: **true**. |
@@ -311,9 +310,8 @@ rather than what gets built (`--test_filter`, `--test_arg`, `--test_output`,
 `--build_event_json_file`, `--execution_log_json_file`) do not count, so runs that
 only change them share one history. A run with no history of its own is expected to
 need the larger of two figures: 1.25 times the median of the latest nine runs of
-the same command in the repository, and the recent peak of its output base. One
-with no history at all asks for `memory_slot_mib`. History lives in
-`estimates.json` in the state directory.
+the same command in the repository, and the recent peak of its output base.
+History lives in `estimates.json` in the state directory.
 
 **Builds with nothing to rebuild skip the queue.** A queued managed `build` or
 `test` in a workspace where Bazel already built successfully first asks Bazel
@@ -346,9 +344,22 @@ That part stops counting when the volume macOS swaps to has less than
 `disk_safety_mib` free, and `count_compressible_memory = false` leaves it out.
 [How it is judged](docs/admission-measurements.md#memory-macos-can-compress-1-january-2027).
 Bazel servers, Docker and other apps count because they occupy
-it. Each admission checks that figure after the safety margin and growth still
-promised to running builds. That is the only question for every build, large or small,
-and any number of them run at once while the answer is yes.
+it.
+
+**Builds start one after another for as long as the Mac copes.** What a build will
+use cannot be known before it runs, so the queue looks instead of guessing. The next
+build, large or small, starts when:
+
+1. Over the last minute, the load average was under 6 per CPU, and macOS read under 600
+   MiB from swap and wrote under 1200 MiB to it.
+2. The last build to start did so 30 seconds ago or more, or has ended. By then what it
+   takes shows in the other readings.
+3. Its Bazel server (1536 MiB, or its usual peak when that is less) fits in the free
+   memory, after the safety margin and what running builds have still to take.
+
+There is no setting for how many that makes: builds at work close the queue and calm
+opens it. A build starts with the CPUs the others leave idle then, and keeps them.
+[What those figures come from](docs/admission-measurements.md#admission-by-how-the-mac-copes-2-january-2027).
 
 | Signal | New builds and tests |
 |---|---|
@@ -356,17 +367,15 @@ and any number of them run at once while the answer is yes.
 | Free disk below `disk_safety_mib` | One build, only with nothing else of the queue running |
 | A memory or disk sensor without data | Wait |
 | Critical memory pressure | One build, only with nothing else of the queue running |
-| Warning pressure | No effect beyond the free memory a build needs |
-| High CPU load, swap in use or growing | No effect |
+| Load or swap traffic at the figures above | None beside those that run |
+| Warning pressure, swap in use | No effect by themselves |
 
-Up-to-date checks run only without any of these limits. Most of these signals come
+Up-to-date checks go on under load and swap traffic, and wait under the other limits. Most of these signals come
 from outside the queue, so waiting for them can last hours: only a full disk or a
 blind sensor stops it completely. `status` reports macOS's pressure level in
 `pressure`; what holds the queue is in `resources.reason`.
 
-**A build needs its usual peak to start, and never more than a slot.** One whose
-usual peak is above `memory_slot_mib` starts once that much is free and grows from
-there. What it really uses is out of the free memory the next build is judged by,
+What a build really uses is out of the free memory the next one is judged by,
 so the queue closes by itself as builds grow. A build may still outgrow the Mac
 after it starts: then nothing else starts beside it.
 
@@ -379,8 +388,7 @@ promised is what a running build asked for and does not use yet. A live server
 needs only what it will still grow. Peaks measured as resident size by older
 versions are discarded.
 
-A build that does not fit waits for free memory. With no build running, one may
-start below that figure, so that large apps cannot stop the queue for good.
+With no build running, one may start whatever the load and the free memory, so that large apps cannot stop the queue for good.
 [Method and admission research](docs/admission-measurements.md).
 
 Recovery takes effect on the next safe sample. Existing grants remain unchanged.

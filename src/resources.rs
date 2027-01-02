@@ -168,6 +168,8 @@ pub enum Limit {
     DiskCritical,
     DiskLow,
     PressureCritical,
+    Swapping,
+    Busy,
 }
 
 impl Limit {
@@ -178,6 +180,8 @@ impl Limit {
             Self::DiskCritical => "disk almost full",
             Self::DiskLow => "low disk space",
             Self::PressureCritical => "memory pressure (critical)",
+            Self::Swapping => "the Mac is moving memory to disk and back",
+            Self::Busy => "the Mac is busy",
         }
     }
 
@@ -191,6 +195,7 @@ impl Limit {
     pub fn mode(self) -> Pressure {
         match self {
             Self::DiskLow | Self::PressureCritical => Pressure::Alone,
+            Self::Swapping | Self::Busy => Pressure::Full,
             _ => Pressure::Held,
         }
     }
@@ -234,6 +239,12 @@ pub struct Signals {
 }
 
 const SWAP_WINDOW_MS: u64 = 60_000;
+const CPU_WINDOW_MS: u64 = 30_000;
+/// Starts that ended in a saturated Mac had one of these three over the minute before them,
+/// see `docs/admission-measurements.md`. The load average also covers a minute.
+const BUSY_LOAD_PER_CPU: f64 = 6.0;
+const SWAP_IN_MIB_PER_MIN: f64 = 600.0;
+const SWAP_OUT_MIB_PER_MIN: f64 = 1200.0;
 const SENSOR_REUSE_MS: u64 = 5000;
 
 /// Readings of one swap sensor over the window, for `status`. A rate needs two readings in
@@ -274,6 +285,7 @@ impl SwapWindow {
 
 #[derive(Default)]
 pub struct Monitor {
+    cpu_busy: std::collections::VecDeque<(u64, f64)>,
     swap_in: SwapWindow,
     swap_out: SwapWindow,
     swap_used: SwapWindow,
@@ -300,6 +312,11 @@ impl Monitor {
             sample.compressible_mib = self.signals.sample.compressible_mib;
             sample.total_mib = self.signals.sample.total_mib;
         }
+        if let Some(busy) = sample.cpu_busy_percent {
+            self.cpu_busy.push_back((sample.at_ms, busy));
+        }
+        self.cpu_busy
+            .retain(|(at, _)| sample.at_ms.saturating_sub(*at) <= CPU_WINDOW_MS);
         // Losing the pressure sensor cannot erase the last critical observation.
         if sample.pressure.is_none() {
             sample.pressure = self.signals.sample.pressure;
@@ -310,6 +327,15 @@ impl Monitor {
             Some(limit)
         } else if sample.memory_pressure() == Some(MemoryPressure::Critical) {
             Some(Limit::PressureCritical)
+        } else if input.is_some_and(|rate| rate >= SWAP_IN_MIB_PER_MIN)
+            || output.is_some_and(|rate| rate >= SWAP_OUT_MIB_PER_MIN)
+        {
+            Some(Limit::Swapping)
+        } else if sample
+            .load_per_cpu
+            .is_some_and(|load| load >= BUSY_LOAD_PER_CPU)
+        {
+            Some(Limit::Busy)
         } else {
             None
         };
@@ -325,6 +351,19 @@ impl Monitor {
 
     pub fn mode(&self) -> Pressure {
         self.signals.limit.map_or(Pressure::Normal, Limit::mode)
+    }
+
+    /// The CPUs a build starts with: what was idle over the last half minute, and never less
+    /// than a quarter, because it keeps them when the others end.
+    pub fn cpu_share(&self, config: &Config) -> u32 {
+        let least = config.cpu_capacity.div_ceil(4);
+        if self.cpu_busy.is_empty() {
+            return config.cpu_capacity;
+        }
+        let busy =
+            self.cpu_busy.iter().map(|(_, busy)| busy).sum::<f64>() / self.cpu_busy.len() as f64;
+        let idle = (1.0 - busy / 100.0).clamp(0.0, 1.0);
+        ((f64::from(config.cpu_capacity) * idle).round() as u32).max(least)
     }
 
     pub fn headroom(&self, config: &Config) -> u64 {
@@ -464,7 +503,7 @@ mod tests {
             ))
             .unwrap()
         };
-        let other = read(r#""swapping""#);
+        let other = read(r#""cpu_overload""#);
         assert_eq!(other.limit, None);
         assert_eq!(other.reason.as_deref(), Some("macOS is swapping"));
         assert_eq!(read(r#""disk_low""#).limit, Some(Limit::DiskLow));
@@ -670,26 +709,60 @@ mod tests {
         assert_eq!(json["limit"], "pressure_critical");
         assert_eq!(json["reason"], "memory pressure (critical)");
     }
-    #[test]
-    fn a_busy_mac_that_swaps_without_running_short_limits_nothing() {
+    fn a_minute_with(
+        load_per_cpu: f64,
+        swapped_in_mib_per_second: u64,
+        swapped_out_mib_per_second: u64,
+    ) -> Monitor {
         let config = Config::default();
-        let mut monitor = settled(&config, 1);
-        for second in 1..=120 {
+        let mut monitor = Monitor::default();
+        for second in 0..=60 {
             monitor.update(
                 Sample {
-                    load_per_cpu: Some(7.8),
-                    cpu_busy_percent: Some(100.0),
-                    swap_used_mib: Some(second * 30),
-                    swap_out_bytes: Some(second * 30 * 1_048_576),
-                    ..sample(1000 + second * 1000, 1, 0)
+                    load_per_cpu: Some(load_per_cpu),
+                    swap_in_bytes: Some(second * swapped_in_mib_per_second * 1_048_576),
+                    swap_out_bytes: Some(second * swapped_out_mib_per_second * 1_048_576),
+                    ..sample(1000 + second * 1000, 2, 0)
                 },
                 &config,
             );
         }
-        assert_eq!(monitor.signals.swap_out_mib_per_min, Some(1800.0));
-        assert_eq!(monitor.signals.swap_growth_mib_per_min, Some(1800.0));
-        assert_eq!(monitor.signals.limit, None);
-        assert_eq!(monitor.headroom(&config), 4976);
+        monitor
+    }
+    #[test]
+    fn a_mac_that_copes_has_room_for_another_build_and_one_that_does_not_has_none() {
+        let limit = |load, swapped_in, swapped_out| {
+            let monitor = a_minute_with(load, swapped_in, swapped_out);
+            (monitor.signals.limit, monitor.mode())
+        };
+        assert_eq!(limit(5.9, 9, 19), (None, Pressure::Normal));
+        assert_eq!(limit(6.0, 0, 0), (Some(Limit::Busy), Pressure::Full));
+        assert_eq!(limit(1.0, 10, 0), (Some(Limit::Swapping), Pressure::Full));
+        assert_eq!(limit(1.0, 0, 20), (Some(Limit::Swapping), Pressure::Full));
+    }
+    #[test]
+    fn a_build_starts_with_the_cpus_the_last_half_minute_left_idle() {
+        let config = Config {
+            cpu_capacity: 10,
+            ..Config::default()
+        };
+        let mut monitor = Monitor::default();
+        assert_eq!(monitor.cpu_share(&config), 10);
+        let mut busy = |from: u64, percent: f64| {
+            for second in from..from + 31 {
+                monitor.update(
+                    Sample {
+                        cpu_busy_percent: Some(percent),
+                        ..sample(second * 1000, 1, 0)
+                    },
+                    &config,
+                );
+            }
+            monitor.cpu_share(&config)
+        };
+        assert_eq!(busy(1, 10.0), 9);
+        assert_eq!(busy(100, 60.0), 4);
+        assert_eq!(busy(200, 100.0), 3);
     }
     #[test]
     fn a_swap_sensor_without_data_holds_nothing() {

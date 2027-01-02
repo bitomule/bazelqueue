@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- builds start one after another for as long as the Mac copes: the next one waits while load or swap traffic is high, and for 30 seconds after the last one started
+- a build starts with the CPUs the others leave idle, instead of `cpu_capacity` for every one
+
+### Removed
+
+- `memory_slot_mib`: a build needs only its Bazel server to start. A configuration that still has it loads, and the setting changes nothing
+
 ## [0.1.26](https://github.com/bitomule/bazelqueue/compare/v0.1.25...v0.1.26) - 2027-01-02
 
 ### Fixed

@@ -4,8 +4,8 @@
 
 [Bazel's resource flags](https://bazel.build/versions/9.2.0/reference/command-line-reference)
 limit actions within a server. HOST_CPUS/HOST_RAM describe the host, not a share
-coordinated between independent servers. Each server gets all the configured CPUs and
-macOS shares them ([why](#admission-by-the-memory-the-mac-has-now-2-january-2027)). Keep `--jobs=64` separate so cache
+coordinated between independent servers. Each server gets the CPUs the others leave idle
+when it starts ([why](#admission-by-how-the-mac-copes-2-january-2027)). Keep `--jobs=64` separate so cache
 checks do not wait behind local CPU limits.
 
 [Ninja pools and GNU jobserver support](https://ninja-build.org/manual.html)
@@ -22,13 +22,12 @@ Alondra #1330, commit `0fd2d0f1837cb940ced1e4561fe933f198e23a20`, uses native
 memory percentage, swap-out deltas, anticipated memory growth and CPU overload.
 Take the sensors and pending growth. Discard its 60-second memory window,
 20%/30% free-memory floors and three-minute warning admission interval: those
-protect agent sessions rather than maximizing build throughput. Swap, CPU load and
-compressor size are diagnostic since
-[January](#admission-by-the-memory-the-mac-has-now-2-january-2027).
+protect agent sessions rather than maximizing build throughput. Compressor size is
+diagnostic.
 
-The dated sections below record what was measured and decided that day. The limits for swap
-and CPU load, `max_builds` and one large build at a time, which some of them introduce, are
-gone.
+The dated sections below record what was measured and decided that day. `max_builds`, one
+large build at a time and the memory slot, which some of them introduce, are gone.
+[The last section](#admission-by-how-the-mac-copes-2-january-2027) is the rule in use.
 
 ## Disk filled with swap, 6 November 2026
 
@@ -536,3 +535,49 @@ its memory: macOS can only compress it or write it to swap, which is what it is 
 to do. And test timeouts count wall time. On Bazel 8.4.2 a test that sleeps 4 seconds passes with
 `--test_timeout=6`; with its Bazel server and everything below it paused for 8 seconds, it ends in
 `TIMEOUT` as soon as it resumes, and the build fails with exit code 3.
+
+## Admission by how the Mac copes, 2 January 2027
+
+Same host, versions 0.1.25 and 0.1.26, readings every 10 seconds from 00:56 to 10:57. The
+rule in use started a build when a slot of memory was free, and the size of that slot had to be
+changed by hand all night. No value was right for long:
+
+| `memory_slot_mib`, CPUs per build | What happened |
+|---|---|
+| 2816, 9 | Load 190; 30 tests cut by their time limit |
+| 5120, 3 | Load 30 with builds waiting |
+| 2048 to 2560, 3 | 6 or 7 builds at once. Load 63, then over 200, and once 880 with 15 GB of swap |
+| 4096, 3 | 2 or 3 builds at once; in over a third of the readings with builds waiting, load was under 40 |
+
+A build that finds everything in the cache takes almost nothing, and one that compiles
+takes gigabytes, minutes after it started. The same slot is too much for one and too little for
+the other.
+
+The readings before each start tell more. 107 builds of a minute or more started beside another
+one. A start was bad when load went over 150 in the ten minutes after it (34), and good when it stayed
+at 110 or under (64). By the minute before the start:
+
+| Next build waits at | Bad starts let through | Good starts let through | Readings with room, of those with builds waiting |
+|---|---|---|---|
+| Load 4 per CPU, 10 MiB/s read, 20 MiB/s written | 6 of 34 | 47 of 64 | 37 % |
+| **Load 6, 10 MiB/s, 20 MiB/s** | **8 of 34** | **51 of 64** | **51 %** |
+| Load 8, 10 MiB/s, 20 MiB/s | 9 of 34 | 55 of 64 | 57 % |
+| Load 6, 20 MiB/s, any write | 10 of 34 | 57 of 64 | 55 % |
+
+These are the readings of a queue that followed another rule: with fewer bad starts, more of
+the night would have had room. An earlier section found that the Mac stays usable at high load. That
+still holds, and it is not what load is for here. Tests have time limits, and with 4 builds
+load was 118 at the median and tests were cut.
+
+Load is an average over a minute, and a Bazel server takes seconds to grow, so builds that start
+together are judged by the same readings. The 30 seconds between starts are for that. A build
+that ends sooner leaves its turn at once, and most runs last a second or two.
+
+**CPUs.** With three CPUs for every build, one alone leaves the Mac idle; with nine, each of
+several builds runs nine actions at once. So a build starts with what is idle then.
+
+**Bazel's load scheduling still ignores macOS's load.** Forty actions that sleep 4 seconds,
+`--jobs=64`, `cpu=11`, Bazel 10.0.0rc5, with the Mac's CPU at 87 to 97 %: 11 at once without
+`--experimental_cpu_load_scheduling` and 22 with it, where a working one would start fewer. That version fixes deadlocks of
+the flag ([#28713](https://github.com/bazelbuild/bazel/issues/28713)) and reads the load from the
+same counters as 9.2.0.

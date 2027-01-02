@@ -190,7 +190,7 @@ pub fn budget(config: &Config, invocation: &Invocation, usage: &Usage) -> Option
     let typical = median(peaks.into_iter().map(|mib| mib as f64).collect())?;
     let memory_mib = ((typical * HEADROOM).ceil() as u64).max(MINIMUM_MEMORY_MIB);
     Some(Budget {
-        memory_mib: memory_mib.min(config.memory_slot()),
+        memory_mib: memory_mib.min(config.start_memory_mib()),
         estimate: Some(Estimate {
             cpu: config.cpu_capacity,
             memory_mib,
@@ -333,7 +333,7 @@ mod tests {
             assert!(test.managed);
             let reserved = budget(&config, &test, &Usage::default())
                 .unwrap_or_else(|| config.request_budget(Admission::Metered, test.managed));
-            assert_eq!((reserved.cpu, reserved.memory_mib), (6, 2048));
+            assert_eq!((reserved.cpu, reserved.memory_mib), (6, 1536));
             let policy = crate::bazel::arguments(&test, &reserved, &config, None);
             let policy = policy[0].to_string_lossy();
             assert!(policy.contains("flag_name:'jobs' set_value {flag_value:'1'"));
@@ -448,8 +448,12 @@ mod tests {
         let history = lookup(&state, &key(&new, &workspace));
         assert_eq!(history.memory_mib, vec![1400]);
         let estimated = budget(&config(), &new, &history).unwrap();
-        assert_eq!((estimated.cpu, estimated.memory_mib), (8, 1750));
-        assert!(!estimated.estimate.unwrap().measured_memory);
+        assert_eq!((estimated.cpu, estimated.memory_mib), (8, 1536));
+        let estimate = estimated.estimate.unwrap();
+        assert_eq!(
+            (estimate.memory_mib, estimate.measured_memory),
+            (1750, false)
+        );
 
         let unseen = invocation(&["test", "//:new"], &root.path().join("unseen"));
         assert!(
@@ -549,8 +553,12 @@ mod tests {
 
         record(&state, &own, 1600).unwrap();
         let measured = budget(&config, &build, &lookup(&state, &own)).unwrap();
-        assert_eq!(measured.memory_mib, 2000);
-        assert!(measured.estimate.unwrap().measured_memory);
+        assert_eq!(measured.memory_mib, 1536);
+        let estimate = measured.estimate.unwrap();
+        assert_eq!(
+            (estimate.memory_mib, estimate.measured_memory),
+            (2000, true)
+        );
 
         let other = invocation(&["build", "//:other"], &workspace);
         let borrowed = lookup(&state, &key(&other, &workspace));
@@ -583,7 +591,7 @@ mod tests {
         assert_eq!(sized("test", &[9000, 1000, 1200]).memory_mib, 1375);
         assert_eq!(sized("build", &[9000, 1000, 1200]).memory_mib, 1500);
         let cold_only = sized("test", &[9000]);
-        assert_eq!(cold_only.memory_mib, config().memory_slot());
+        assert_eq!(cold_only.memory_mib, config().start_memory_mib());
         assert_eq!(cold_only.estimate.unwrap().memory_mib, 11_250);
         assert_eq!(cold_only.cpu, 8);
     }
