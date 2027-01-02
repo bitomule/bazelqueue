@@ -202,7 +202,9 @@ reading for five seconds, then holds admission.
 `brake::Brake` decides when running builds must give memory back. It is pure and takes
 the same samples as the monitor: the time between two consecutive critical readings at most
 five seconds apart counts as critical, and ten such seconds within the last fifteen, with
-the last reading still critical, are a shortage. Missing readings prove nothing.
+the last reading still critical, are a shortage. So is a minute, its last seconds included,
+in which both `swap_in_bytes` and `swap_out_bytes` grew by 40 MiB a second or more above
+normal pressure. Missing readings prove nothing.
 `brake::victim` picks the running managed build or test with the latest `started_at_ms`,
 if at least two hold build capacity and its guardian declared `Progress::returnable`; older
 guardians do not know `Event::Return` and are never chosen. It reads the samples, not the

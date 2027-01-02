@@ -484,7 +484,22 @@ run out of memory. What XNU does then, with N and C as
 
 The second row is the signal. At critical pressure macOS is always writing to swap, and it
 stops both at the same level. So the time spent there is the time during which swapping has
-not kept up, whatever the disk speed, and no second signal is needed.
+not kept up, whatever the disk speed.
+
+It is not enough by itself. On 2 January, with version 0.1.25, the Mac never reached critical
+pressure and still spent 12 minutes at load 320 to 880 with 13 GB of swap, moving the same
+memory in and out while tests ran into their time limits. What those minutes have that no
+other has is the swap traffic in both directions. Readings every 10 s from 01:00 to 08:20,
+by the lower of the two rates over each minute:
+
+| Both directions over, for a minute | When |
+|---|---|
+| 10 MiB/s | 22 episodes, most of them with the Mac usable |
+| 20 MiB/s | 16 episodes |
+| 40 MiB/s | 04:12 to 04:17, four moments of a minute or two until 05:46, and 08:09 to 08:20: 4 builds or more each time, with tests cut by their time limit |
+
+Writing alone is what macOS does to make room, and says nothing. So the second signal is 40
+MiB/s in both directions over a whole minute and over its last ten seconds.
 
 | Candidate | On the recorded readings |
 |---|---|

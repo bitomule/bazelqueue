@@ -19,6 +19,12 @@ const LONGEST_GAP_MS: u64 = 5_000;
 /// Two swap files. Without room for the next one macOS kills the process that holds most
 /// of the compressor, or asks the user to quit applications.
 const SWAP_DISK_FLOOR_MIB: u64 = 2048;
+/// macOS can spend its time moving the same pages in and out without ever reaching critical
+/// pressure. Over a whole minute, both directions passed 40 MiB a second only while 4 builds
+/// or more starved each other (load 130 to 880 on 11 cores, tests cut by their time limit);
+/// writing alone, as when idle programs leave memory, is no harm.
+const THRASHING_MS: u64 = 60_000;
+const THRASHING_MIB_PER_SECOND: u64 = 40;
 
 /// What macOS is running out of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +78,7 @@ impl SentBack {
 struct Reading {
     at_ms: u64,
     cause: Option<Cause>,
+    swapped_in_bytes: Option<u64>,
     swapped_out_bytes: Option<u64>,
 }
 
@@ -93,25 +100,26 @@ impl Brake {
         self.readings.push_back(Reading {
             at_ms: sample.at_ms,
             cause: cause(sample),
+            swapped_in_bytes: sample.swap_in_bytes,
             swapped_out_bytes: sample.swap_out_bytes,
         });
         while self
             .readings
             .front()
-            .is_some_and(|first| sample.at_ms - first.at_ms > WINDOW_MS)
+            .is_some_and(|first| sample.at_ms - first.at_ms > THRASHING_MS + LONGEST_GAP_MS)
         {
             self.readings.pop_front();
         }
-        self.shortage = self.judge(sample);
+        self.shortage = self.judge(sample).or_else(|| self.thrashing(sample));
     }
 
     fn judge(&self, sample: &Sample) -> Option<Shortage> {
-        let (first, last) = (self.readings.front()?, self.readings.back()?);
+        let recent = self.last(WINDOW_MS);
+        let (first, last) = (recent.first()?, recent.last()?);
         let cause = last.cause?;
-        let lasted_ms = self
-            .readings
+        let lasted_ms = recent
             .iter()
-            .zip(self.readings.iter().skip(1))
+            .zip(recent.iter().skip(1))
             .filter(|(before, after)| before.cause.is_some() && after.cause.is_some())
             .map(|(before, after)| after.at_ms - before.at_ms)
             .filter(|gap| *gap <= LONGEST_GAP_MS)
@@ -128,6 +136,47 @@ impl Brake {
             swap_used_mib: sample.swap_used_mib,
             swap_disk_free_mib: sample.swap_disk_free_mib,
         })
+    }
+
+    /// Both the whole minute and its last seconds have to be over the rate: a burst that has
+    /// ended stops nothing.
+    fn thrashing(&self, sample: &Sample) -> Option<Shortage> {
+        if sample.memory_pressure()? == MemoryPressure::Normal {
+            return None;
+        }
+        let over = |window_ms: u64| {
+            let readings = self.last(window_ms + LONGEST_GAP_MS);
+            let (first, last) = (readings.first()?, readings.last()?);
+            let lasted_ms = last.at_ms - first.at_ms;
+            let followed = readings
+                .windows(2)
+                .all(|pair| pair[1].at_ms - pair[0].at_ms <= LONGEST_GAP_MS);
+            let moved_mib =
+                |now: Option<u64>, before: Option<u64>| Some(now?.saturating_sub(before?) >> 20);
+            let swapped_in = moved_mib(last.swapped_in_bytes, first.swapped_in_bytes)?;
+            let swapped_out = moved_mib(last.swapped_out_bytes, first.swapped_out_bytes)?;
+            let least = THRASHING_MIB_PER_SECOND * lasted_ms / 1000;
+            (followed && lasted_ms >= window_ms && swapped_in.min(swapped_out) >= least)
+                .then_some((lasted_ms, swapped_out))
+        };
+        over(SUSTAINED_MS)?;
+        let (lasted_ms, swapped_out_mib) = over(THRASHING_MS)?;
+        Some(Shortage {
+            cause: Cause::Memory,
+            lasted_ms,
+            swapped_out_mib,
+            swap_used_mib: sample.swap_used_mib,
+            swap_disk_free_mib: sample.swap_disk_free_mib,
+        })
+    }
+
+    fn last(&self, window_ms: u64) -> Vec<Reading> {
+        let now = self.readings.back().map_or(0, |last| last.at_ms);
+        self.readings
+            .iter()
+            .filter(|reading| now - reading.at_ms <= window_ms)
+            .copied()
+            .collect()
     }
 
     pub fn shortage(&self) -> Option<Shortage> {
@@ -295,6 +344,42 @@ mod tests {
             ..full(at, at * 20, 2)
         };
         assert_eq!(judged((0..=30).map(roomy)), None);
+    }
+
+    fn swapping(at: u64, pressure: u32, in_mib: u64, out_mib: u64) -> Sample {
+        Sample {
+            swap_in_bytes: Some(in_mib * 1_048_576),
+            ..reading(at * 1000, pressure, out_mib)
+        }
+    }
+
+    #[test]
+    fn a_minute_moving_the_same_memory_in_and_out_is_a_shortage_without_critical_pressure() {
+        let both = |seconds: u64, rate: u64| {
+            judged((0..=seconds).map(|at| swapping(at, 2, at * rate, at * rate)))
+        };
+        assert_eq!(both(59, 60), None);
+        let shortage = both(60, 60).unwrap();
+        assert_eq!(shortage.cause, Cause::Memory);
+        assert_eq!(shortage.lasted_ms, 60_000);
+        assert_eq!(shortage.swapped_out_mib, 3600);
+        assert_eq!(both(600, 39), None);
+    }
+
+    #[test]
+    fn swapping_one_way_or_under_normal_pressure_or_already_over_stops_nothing() {
+        let minutes = |sample: fn(u64) -> Sample| judged((0..=300).map(sample));
+        assert_eq!(minutes(|at| swapping(at, 2, at * 5, at * 200)), None);
+        assert_eq!(minutes(|at| swapping(at, 2, at * 200, at * 5)), None);
+        assert_eq!(minutes(|at| swapping(at, 1, at * 90, at * 90)), None);
+        let mut brake = Brake::default();
+        for at in 0..=70 {
+            let moved = at.min(60) * 90;
+            brake.observe(&swapping(at, 2, moved, moved));
+        }
+        assert_eq!(brake.shortage(), None);
+        let blind = |at: u64| swapping(at * 6, 2, at * 600, at * 600);
+        assert_eq!(judged((0..=40).map(blind)), None);
     }
 
     #[test]

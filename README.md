@@ -87,7 +87,7 @@ waits. In a terminal, every position change is shown as it happens.
 | A call only reads (`query`, `cquery`, `aquery`, `info`, `mod graph` and the other `mod` query types) | It starts at once. `mod tidy` rewrites MODULE.bazel and queues like a build. |
 | A build or test has nothing to rebuild | Bazel's own up-to-date check runs in a small fast-lane slot; if it passes, the call starts at once instead of waiting behind other builds. |
 | The machine runs short | New builds wait for memory; running ones go on. Critical memory pressure or low disk space admit a build only with nothing else of the queue running. A disk almost full or a sensor without data hold new builds. A busy CPU and swap hold nothing: macOS shares the CPU, and the Mac's free memory already says whether there is room. |
-| The Mac runs out of memory anyway | When macOS stays at critical pressure for ten of the last fifteen seconds, the build or test that entered last is stopped and goes back to its place in the queue. Its call keeps waiting, runs the same command again and exits with the final result. It happens at most once to each call, and never to a build running alone, to `run` or to `exec`. [How it works](#when-memory-runs-out). |
+| The Mac runs out of memory anyway | When macOS stays at critical pressure for ten of the last fifteen seconds, or swaps heavily both ways for a minute, the build or test that entered last is stopped and goes back to its place in the queue. Its call keeps waiting, runs the same command again and exits with the final result. It happens at most once to each call, and never to a build running alone, to `run` or to `exec`. [How it works](#when-memory-runs-out). |
 | The caller disappears | Its owned backend is cancelled. Capacity is retained until completion or verified recovery. |
 | A dead build leaves processes behind | Once a minute the coordinator ends processes that have no parent and were built in, or are running an action of, a Bazel output base with no live server, even if that folder was deleted. An orphaned action ends with everything below it. `bazelqueue status` says how many it ended. |
 | A build stops progressing | With no Bazel events, output or CPU for `stall_minutes`, the call exits with 124 (`TIMEOUT`) and its hung server is killed. A slow test keeps running: Bazel's progress lines count as output. |
@@ -393,9 +393,11 @@ of memory all the same, bazelqueue stops one build before macOS has to kill a pr
 
 - **When.** macOS has been at critical pressure for 10 of the last 15 seconds and still
   is. macOS leaves that level once it has written enough to swap, so staying there means
-  that swapping is not keeping up. The other case is a swap volume with less than 2 GiB
-  free, at warning pressure, while macOS still writes to it. Warning pressure by itself,
-  a short spike and a sensor without data stop nothing.
+  that swapping is not keeping up. There are two more cases, both at warning pressure or
+  worse: for a whole minute macOS has read from swap and written to it more than 40 MiB a
+  second each way, so the builds spend their time waiting for each other's memory; or the
+  swap volume has less than 2 GiB free while macOS still writes to it. Warning pressure by
+  itself, swapping one way, a short spike and a sensor without data stop nothing.
   [Evidence for the numbers](docs/admission-measurements.md#sending-a-build-back-2-january-2027).
 - **Which.** The managed `build` or `test` that entered last, and only while another
   managed build keeps running. Another one is stopped only if readings taken after the
