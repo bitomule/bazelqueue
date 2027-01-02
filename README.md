@@ -86,7 +86,8 @@ waits. In a terminal, every position change is shown as it happens.
 | A build is more urgent than the queue ahead of it | Give it `BAZELQUEUE_PRIORITY=high` (or `bazelqueue exec --priority high -- ...`). In the queue, higher priority goes first and arrival order breaks ties; it takes the next free slot but never cuts a running build, and the memory and disk limits apply to it like to any other call. `low` waits behind `normal` and `high`, with no aging. |
 | A call only reads (`query`, `cquery`, `aquery`, `info`, `mod graph` and the other `mod` query types) | It starts at once. `mod tidy` rewrites MODULE.bazel and queues like a build. |
 | A build or test has nothing to rebuild | Bazel's own up-to-date check runs in a small fast-lane slot; if it passes, the call starts at once instead of waiting behind other builds. |
-| The machine runs short | New builds wait for memory; running ones are left alone. Critical memory pressure or low disk space admit a build only with nothing else of the queue running. A disk almost full or a sensor without data hold new builds. A busy CPU and swap hold nothing: macOS shares the CPU, and the Mac's free memory already says whether there is room. |
+| The machine runs short | New builds wait for memory; running ones go on. Critical memory pressure or low disk space admit a build only with nothing else of the queue running. A disk almost full or a sensor without data hold new builds. A busy CPU and swap hold nothing: macOS shares the CPU, and the Mac's free memory already says whether there is room. |
+| The Mac runs out of memory anyway | When macOS stays at critical pressure for ten of the last fifteen seconds, the build or test that entered last is stopped and goes back to its place in the queue. Its call keeps waiting, runs the same command again and exits with the final result. It happens at most once to each call, and never to a build running alone, to `run` or to `exec`. [How it works](#when-memory-runs-out). |
 | The caller disappears | Its owned backend is cancelled. Capacity is retained until completion or verified recovery. |
 | A dead build leaves processes behind | Once a minute the coordinator ends processes that have no parent and were built in, or are running an action of, a Bazel output base with no live server, even if that folder was deleted. An orphaned action ends with everything below it. `bazelqueue status` says how many it ended. |
 | A build stops progressing | With no Bazel events, output or CPU for `stall_minutes`, the call exits with 124 (`TIMEOUT`) and its hung server is killed. A slow test keeps running: Bazel's progress lines count as output. |
@@ -126,6 +127,10 @@ needed for an agent to read it at the moment it would start polling.
   `bazelqueue: finished` and `bazelqueue: FAILED`: exit code, queue wait, run
   time, and each failed test or target with its `test.log` path. Open a test log
   only for a failure you need to fix; do not read the whole build output.
+- **`sent ID back to the queue: the Mac ran out of memory` is not a failure.**
+  Bazel prints that it was interrupted just before. The call keeps waiting and
+  runs the build again; its exit code is that of the last run. The summary then
+  says `sent_back=1 (out of memory) discarded=42.0s`. Do not start it again.
 - **Exit 124 with `TIMEOUT` means the build stopped progressing,** not that it
   failed: bazelqueue cut it and killed its Bazel server. The summary's `stall`
   field holds the evidence. Run it again; the next call starts a fresh server.
@@ -380,6 +385,39 @@ start below that figure, so that large apps cannot stop the queue for good.
 
 Recovery takes effect on the next safe sample. Existing grants remain unchanged.
 
+### When memory runs out
+
+Admission decides what starts, not how much a running build grows. If macOS runs out
+of memory all the same, bazelqueue stops one build before macOS has to kill a process
+(macOS only):
+
+- **When.** macOS has been at critical pressure for 10 of the last 15 seconds and still
+  is. macOS leaves that level once it has written enough to swap, so staying there means
+  that swapping is not keeping up. The other case is a swap volume with less than 2 GiB
+  free, at warning pressure, while macOS still writes to it. Warning pressure by itself,
+  a short spike and a sensor without data stop nothing.
+  [Evidence for the numbers](docs/admission-measurements.md#sending-a-build-back-2-january-2027).
+- **Which.** The managed `build` or `test` that entered last, and only while another
+  managed build keeps running. Another one is stopped only if readings taken after the
+  first has really ended show the same shortage.
+- **When it runs again.** Once the Mac has free all the memory the build was using when it
+  stopped, not only what a build normally needs to start, or with nothing else of the queue
+  running. Until then up to four later calls that fit may go first.
+- **What the caller sees.** One line on stderr. The request keeps its place, its priority
+  and its ID. Tests that already passed come from Bazel's cache in the second run. Each
+  call goes back at most once, so every build ends.
+- **Build event files.** A program that follows `--build_event_json_file` reads the
+  stopped run's `buildFinished` (exit code 8, `INTERRUPTED`), then the file is emptied
+  while the request waits, and then the second run writes it from the beginning. A file
+  that got shorter means: start over. `--build_event_binary_file` and
+  `--build_event_text_file` are emptied too. If a file is set under a `--config` of a
+  `.bazelrc`, bazelqueue cannot tell which one it is, and only Bazel empties it when the
+  second run starts.
+
+`status` marks the request while it stops and after it went back; `status --json` has the
+readings in `jobs[].sent_back` and the hourly count in `utilization[].sent_back`, and the
+`Last 24 h` line adds them up.
+
 `bazelqueue status` and `status --json` show hourly utilization for the latest
 24 hours: observed time, time with a build running, reserved memory, and
 actual host CPU use. Parallel builds count once in busy time. Percentages use
@@ -450,11 +488,11 @@ and any limitations are recorded in the validation evidence below.
 
 | Layer | Checks | Evidence covered |
 |---|---:|---|
-| Unit | 201 | Scheduling, injected recovery/liveness, resource samples, utilization and wait accounting, per-target memory estimates, framing, configuration and persistent drain state. |
-| Process E2E | 73 | FIFO/rank, footprint of a server tree, per-job waits, action memory advice, priority overtaking, warning parallelism, pressure/swap recovery, cancellation, restart, raw argument bytes, retained executables and failure diagnostics. |
+| Unit | 184 | Scheduling, sending a build back on lack of memory, injected recovery/liveness, resource samples, utilization and wait accounting, per-target memory estimates, framing, configuration and persistent drain state. |
+| Process E2E | 70 | FIFO/rank, footprint of a server tree, per-job waits, action memory advice, priority overtaking, warning parallelism, pressure/swap recovery, a build sent back and run again, cancellation, restart, raw argument bytes, retained executables and failure diagnostics. |
 | Installation | 17 | Interrupted setup, rollback, upgrades, original backups and shell activation. |
 | Interactive PTY | 3 | Terminal input, Ctrl-C and Ctrl-Z/fg in a real shell. |
-| Native Bazel | 14 per version | Parallel held actions under warning, paused guardians, interrupted retirement, orphan recovery and run handoff; matrix: 8.4.2 and 9.2.0. |
+| Native Bazel | 15 per version | Parallel held actions under warning, paused guardians, interrupted retirement, orphan recovery, a test sent back and run again, and run handoff; matrix: 8.4.2 and 9.2.0. |
 
 We deleted the original frontend executable during a live build and restarted
 the coordinator; retained ownership and native run handoff still completed.

@@ -3,7 +3,11 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{platform::Identity, stall::Stall};
+use crate::{
+    brake::{SentBack, Shortage},
+    platform::Identity,
+    stall::Stall,
+};
 use std::{
     collections::BTreeMap,
     io,
@@ -189,6 +193,9 @@ pub struct NativeServer {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Progress {
     pub events: Option<PathBuf>,
+    /// The guardian understands `Event::Return` and can run this build again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returnable: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,6 +226,10 @@ pub enum Message {
     },
     RunPhase {
         child: Identity,
+    },
+    /// Bazel stopped after `Event::Return`; the request waits again with its own budget.
+    Returned {
+        budget: Budget,
     },
     Finish {
         code: i32,
@@ -254,6 +265,8 @@ pub struct Job {
     pub progress: Option<Progress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall: Option<Stall>,
+    #[serde(default, skip_serializing_if = "SentBack::is_never")]
+    pub sent_back: SentBack,
     /// Unix milliseconds at which the request entered the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_at_ms: Option<u64>,
@@ -455,6 +468,10 @@ pub enum Event {
     /// Cut the backend and report the job as a time failure.
     Stalled {
         stall: Stall,
+    },
+    /// Stop the backend and go back to the queue: the machine ran out of memory.
+    Return {
+        shortage: Shortage,
     },
     Ack,
     Owned {

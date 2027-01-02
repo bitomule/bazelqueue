@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::{
+    brake::{self, Brake, SentBack},
     config::{Config, Paths},
     platform,
     protocol::{self, Event, FastLane, Job, Message, NativeServer, Snapshot},
@@ -56,6 +57,13 @@ struct Look {
     adopted: Option<NativeServer>,
 }
 
+/// Timer ticks between readings of the machine: a second.
+const SAMPLE_TICKS: u64 = if cfg!(feature = "test-fixtures") {
+    1
+} else {
+    4
+};
+
 /// Timer ticks between sweeps for orphaned build processes: a minute.
 const REAP_TICKS: u64 = if cfg!(feature = "test-fixtures") {
     2
@@ -74,6 +82,9 @@ fn reap_scope(paths: &Paths) -> PathBuf {
         PathBuf::from("/")
     }
 }
+
+/// The levels the brake trusts are those of macOS; elsewhere pressure is only approximated.
+const BRAKES: bool = cfg!(any(target_os = "macos", feature = "test-fixtures"));
 
 /// Timer ticks between looks at a running job. Test readings are virtual, so
 /// waiting for the real cadence would only slow them down.
@@ -974,6 +985,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     let started = Instant::now();
     let mut sampler = platform::ResourceSampler::default();
     let mut monitor = Monitor::default();
+    let mut brake = Brake::default();
     monitor.update(
         sample_resources(&paths, &config, &mut sampler, 0, &store.jobs()?),
         &config,
@@ -1038,7 +1050,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                                 Err(error)=>{notify(&reply,Event::Error {message:error.to_string()});continue;},
                             }
                         }
-                        let result=handle(&paths,&store,&config,&daemon,&monitor,&usage,reaped.load(Ordering::SeqCst),connection,message,&reply,&mut sessions,&mut connection_ids);
+                        let result=handle(&paths,&store,&config,&daemon,&monitor,&mut usage,reaped.load(Ordering::SeqCst),connection,message,&reply,&mut sessions,&mut connection_ids);
                         if let Err(error)=result {notify(&reply,Event::Error {message:error.to_string()});}
                     }
                     None=>break,
@@ -1055,7 +1067,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                         sweeping.store(false, Ordering::SeqCst);
                     });
                 }
-                if tick%4==0 {
+                if tick.is_multiple_of(SAMPLE_TICKS) {
                     if let Ok(updated)=Config::load(&paths) {config=updated;}
                     let sampled_jobs=store.jobs()?;
                     let sample=sample_resources(&paths, &config, &mut sampler, started.elapsed().as_millis() as u64, &sampled_jobs);
@@ -1070,6 +1082,8 @@ pub async fn run(paths: Paths) -> Result<()> {
                             if let Some(reserved)=reserved_mib.get(&id) {usage.record_run(unix_ms(),*reserved,peak);}
                         }
                     }
+                    if sampled_jobs.iter().any(|job| job.state=="running" && matches!(job.sent_back,SentBack::Stopping(_))) {brake.forget();}
+                    else if BRAKES {brake.observe(&sample);}
                     monitor.update(sample, &config);
                 }
 
@@ -1083,10 +1097,22 @@ pub async fn run(paths: Paths) -> Result<()> {
             let window_ms = config.stall_window_ms();
             watches.retain(|id, _| {
                 window_ms > 0
-                    && jobs
-                        .iter()
-                        .any(|job| &job.request.id == id && !job.terminal())
+                    && jobs.iter().any(|job| {
+                        &job.request.id == id && !job.terminal() && job.state != "queued"
+                    })
             });
+            if let Some(shortage) = brake.shortage()
+                && let Some(sequence) = brake::victim(&jobs)
+                && let Some(job) = jobs.iter_mut().find(|job| job.sequence == sequence)
+            {
+                job.sent_back = SentBack::Stopping(shortage);
+                store.save(job)?;
+                brake.forget();
+                eprintln!(
+                    "bazelqueue: sending {} back to the queue: {shortage:?}",
+                    job.request.id
+                );
+            }
             let previous_budgets: HashMap<_, _> = jobs
                 .iter()
                 .map(|job| (job.sequence, job.request.budget.clone()))
@@ -1321,6 +1347,11 @@ pub async fn run(paths: Paths) -> Result<()> {
                 {
                     notify(reply, Event::Stalled { stall });
                 }
+                if let (SentBack::Stopping(shortage), Some((_, reply))) =
+                    (job.sent_back, sessions.get(&job.request.id))
+                {
+                    notify(reply, Event::Return { shortage });
+                }
             }
             store.trim()?;
             usage.observe(Observation {
@@ -1357,7 +1388,7 @@ fn handle(
     config: &Config,
     daemon: &Daemon,
     monitor: &Monitor,
-    usage: &Utilization,
+    usage: &mut Utilization,
     reaped: u64,
     connection: u64,
     message: Message,
@@ -1550,6 +1581,24 @@ fn handle(
                     job.child = Some(child);
                     job.state = "run_phase".into();
                 }
+                Message::Returned { budget } => match job.sent_back {
+                    SentBack::Stopping(shortage) if job.state == "running" => {
+                        job.sent_back = SentBack::Done(shortage);
+                        job.state = "queued".into();
+                        job.child = None;
+                        job.progress = None;
+                        job.started_at_ms = None;
+                        job.stall = None;
+                        job.code = None;
+                        job.reason = None;
+                        job.fast = FastLane::Declined;
+                        job.request.budget = budget;
+                        usage.record_sent_back(unix_ms());
+                    }
+                    // Said again by a guardian that never heard the first answer.
+                    SentBack::Done(_) => {}
+                    _ => bail!("request was not asked to return"),
+                },
                 Message::Finish {
                     code,
                     stopped,
@@ -2051,7 +2100,7 @@ mod tests {
             config,
             &Daemon::current().unwrap(),
             monitor,
-            &Utilization::default(),
+            &mut Utilization::default(),
             0,
             1,
             message,

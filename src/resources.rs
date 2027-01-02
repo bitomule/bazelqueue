@@ -435,6 +435,7 @@ mod tests {
             passed: 0,
             progress: None,
             stall: None,
+            sent_back: Default::default(),
             queued_at_ms: None,
             started_at_ms: None,
             wait: None,

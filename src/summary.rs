@@ -61,6 +61,12 @@ pub struct Summary {
     /// Present when bazelqueue cut the job because it stopped progressing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall: Option<crate::stall::Stall>,
+    /// Times bazelqueue stopped the build and queued it again because memory ran out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sent_back: u32,
+    /// How long those stopped runs took; `ran_ms` is the final one alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_back_ran_ms: Option<u64>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -330,6 +336,13 @@ impl Summary {
             duration(self.queued_ms),
             duration(self.ran_ms),
         );
+        if let Some(discarded) = self.sent_back_ran_ms {
+            first.push_str(&format!(
+                " sent_back={} (out of memory) discarded={}",
+                self.sent_back,
+                duration(discarded)
+            ));
+        }
         if let Some(reason) = &self.reason {
             first.push_str(&format!(" reason={reason}"));
         }
@@ -586,6 +599,20 @@ mod tests {
             unmanaged.lines(None),
             ["bazelqueue: finished 7-1 exit=0 queued=0.4s ran=1m05s failed=unreported"]
         );
+    }
+
+    #[test]
+    fn a_build_that_went_back_to_the_queue_says_what_the_stopped_run_took() {
+        let mut returned = summary(0);
+        returned.sent_back = 1;
+        returned.sent_back_ran_ms = Some(42_000);
+        let line = returned.lines(None).remove(0);
+        assert!(
+            line.contains(" ran=1m05s sent_back=1 (out of memory) discarded=42.0s failed=0"),
+            "{line}"
+        );
+        let written = serde_json::to_string(&summary(0)).unwrap();
+        assert!(!written.contains("sent_back"), "{written}");
     }
 
     fn aged(path: &Path, now: SystemTime, age: Duration) {

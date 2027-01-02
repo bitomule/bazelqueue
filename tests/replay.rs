@@ -3,11 +3,12 @@
 //! history stays outside the repository: point `BAZELQUEUE_REPLAY_RUNS` at a
 //! `runs` directory and run the ignored test with `--nocapture`.
 use bazelqueue::{
+    brake::Brake,
     config::Config,
     estimate::Usage,
     platform::Identity,
     protocol::{Budget, FastLane, Job, NativeServer, Priority, Request},
-    resources,
+    resources::{self, Sample},
     scheduler::{self, Capacity, Pressure},
 };
 use std::collections::HashMap;
@@ -92,6 +93,7 @@ fn job(sequence: u64, request: Request, state: &str) -> Job {
         passed: 0,
         progress: None,
         stall: None,
+        sent_back: Default::default(),
         queued_at_ms: None,
         started_at_ms: None,
         wait: None,
@@ -388,4 +390,51 @@ fn replay_the_recorded_history() {
             println!("{}", summary("   cheap runs only", &outcome.cheap_waits));
         }
     }
+}
+
+/// Memory readings of a real Mac through the rule that sends builds back. One JSON object
+/// per line: `t` in seconds, `level` and `swapped_out_pages`. Each reading is held until the
+/// next one, the worst case for a rule that must not fire.
+#[test]
+#[ignore = "reads the memory readings named by BAZELQUEUE_REPLAY_MEMORY"]
+fn replay_memory_readings_through_the_brake() {
+    let path = std::env::var("BAZELQUEUE_REPLAY_MEMORY").expect("BAZELQUEUE_REPLAY_MEMORY");
+    let readings: Vec<(f64, u32, u64)> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            (
+                value["t"].as_f64().unwrap(),
+                value["level"].as_u64().unwrap() as u32,
+                value["swapped_out_pages"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let start = readings[0].0;
+    let mut brake = Brake::default();
+    let (mut fired, mut critical) = (0, 0);
+    for pair in readings.windows(2) {
+        let ((at, level, pages), (next, ..)) = (pair[0], pair[1]);
+        critical += u32::from(level == 4);
+        let mut second = at;
+        while second < next {
+            brake.observe(&Sample {
+                at_ms: ((second - start) * 1000.0) as u64,
+                pressure: Some(level),
+                swap_out_bytes: Some(pages * 16_384),
+                ..Sample::default()
+            });
+            if let Some(shortage) = brake.shortage() {
+                fired += 1;
+                println!("{:.0} s: {shortage:?}", second - start);
+            }
+            second += 1.0;
+        }
+    }
+    println!(
+        "{} readings over {:.0} s, {critical} critical: fired {fired} times",
+        readings.len(),
+        readings[readings.len() - 1].0 - start
+    );
 }

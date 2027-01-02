@@ -1,5 +1,6 @@
 #![cfg(feature = "test-fixtures")]
 use bazelqueue::{
+    brake::{Cause, SentBack},
     config::{Config, Paths},
     coordinator,
     platform::{self, Identity},
@@ -3992,4 +3993,460 @@ fn an_agent_learns_a_queued_result_from_one_backgrounded_call() {
     assert_eq!(saved["id"], id.as_str());
     assert_eq!(saved["exit_code"], 3);
     assert_eq!(fs::read(&copy).unwrap(), fs::read(&summary_path).unwrap());
+}
+
+const RUNNING_OUT: u32 = 4;
+const WITH_ROOM: u32 = 1;
+
+/// A Mac whose memory readings the test writes, up to four virtual seconds apart.
+struct Memory {
+    second: u64,
+}
+impl Memory {
+    fn new(harness: &mut Harness) -> Self {
+        let mut memory = Self { second: 100 };
+        memory.read(harness, WITH_ROOM, 8);
+        memory
+    }
+    /// Waits until the coordinator has judged each reading, so none is skipped.
+    fn read(&mut self, harness: &mut Harness, pressure: u32, seconds: u64) -> Snapshot {
+        let mut last = None;
+        let end = self.second + seconds;
+        while self.second < end {
+            self.second = end.min(self.second + 4);
+            let at_ms = self.second * 1000;
+            let sample = serde_json::json!({"at_ms":at_ms,"pressure":pressure,"total_mib":18432,"available_mib":12000,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":4096,"disk_free_mib":1048576});
+            platform::atomic_write(
+                &harness.paths.root.join("resources.json"),
+                &serde_json::to_vec(&sample).unwrap(),
+            )
+            .unwrap();
+            last = Some(harness.wait(|s| {
+                s.resources
+                    .as_ref()
+                    .is_some_and(|resources| resources.sample.at_ms == at_ms)
+            }));
+        }
+        last.unwrap()
+    }
+}
+
+/// An emulated build that runs until its stream is written to.
+struct Held {
+    client: Child,
+    state: PathBuf,
+    listener: UnixListener,
+    events: PathBuf,
+}
+fn held(harness: &Harness, name: &str) -> Held {
+    let state = emulated_workspace(harness, name);
+    let socket = harness.sockets.path().join(format!("{name}.sock"));
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::write(state.join("hold"), socket.to_str().unwrap()).unwrap();
+    let events = harness.root.path().join(format!("{name}.events.json"));
+    let flag = format!("--build_event_json_file={}", events.display());
+    let client = emulated_bazel(harness, name, &["test", "//:x", &flag])
+        .spawn()
+        .unwrap();
+    Held {
+        client,
+        state,
+        listener,
+        events,
+    }
+}
+fn job<'a>(snapshot: &'a Snapshot, name: &str) -> &'a bazelqueue::protocol::Job {
+    snapshot
+        .jobs
+        .iter()
+        .find(|job| job.request.workspace.ends_with(&format!("/{name}")))
+        .unwrap()
+}
+fn runs(build: &Held) -> usize {
+    emulated_log(&build.state)
+        .iter()
+        .filter(|line| *line == "run")
+        .count()
+}
+/// Two builds side by side; the second one entered last.
+fn two_running(harness: &mut Harness) -> (Held, UnixStream, Held, UnixStream) {
+    let older = held(harness, "older");
+    let first = Harness::accepted(&older.listener);
+    let newest = held(harness, "newest");
+    let second = Harness::accepted(&newest.listener);
+    harness.wait(|s| job(s, "newest").state == "running");
+    (older, first, newest, second)
+}
+/// Makes a build outlive the interrupt until its stream is written to.
+fn survives_interrupt(harness: &Harness, name: &str) {
+    fs::write(
+        emulated_workspace(harness, name).join("ignore_interrupt"),
+        "",
+    )
+    .unwrap();
+}
+
+#[test]
+fn when_memory_runs_out_the_newest_build_goes_back_and_its_caller_still_gets_exit_zero() {
+    let mut harness = Harness::new(2);
+    let mut memory = Memory::new(&mut harness);
+    let (older, mut first, newest, _stopped) = two_running(&mut harness);
+    memory.read(&mut harness, RUNNING_OUT, 4);
+    let later = held(&harness, "later");
+    harness.wait(|s| {
+        s.jobs
+            .iter()
+            .any(|job| job.request.workspace.ends_with("/later") && job.state == "queued")
+    });
+    assert!(fs::metadata(&newest.events).unwrap().len() > 0);
+
+    memory.read(&mut harness, RUNNING_OUT, 15);
+    let waiting = harness.wait(|s| job(s, "newest").state == "queued");
+    let SentBack::Done(shortage) = job(&waiting, "newest").sent_back else {
+        panic!("{:?}", job(&waiting, "newest"));
+    };
+    assert_eq!(shortage.cause, Cause::Memory);
+    assert_eq!(job(&waiting, "older").state, "running");
+    assert!(job(&waiting, "older").sent_back.is_never());
+    assert_eq!(job(&waiting, "newest").child, None);
+    assert!(
+        job(&waiting, "newest")
+            .request
+            .budget
+            .estimate
+            .is_some_and(|had| had.measured_memory && had.memory_mib > 0)
+    );
+    assert_eq!(fs::metadata(&newest.events).unwrap().len(), 0);
+    let waiting = harness.wait(|s| {
+        [("newest", 1), ("later", 2)].iter().all(|(name, place)| {
+            job(s, name)
+                .wait
+                .as_ref()
+                .is_some_and(|wait| wait.position == *place)
+        })
+    });
+    assert_eq!(
+        bazelqueue::utilization::Day::of(&waiting.utilization).sent_back,
+        1
+    );
+    let status = harness.command().arg("status").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("sent back to the queue once"),
+        "{status:?}"
+    );
+
+    first.write_all(b"F").unwrap();
+    assert!(finished(older.client).status.success());
+    memory.read(&mut harness, WITH_ROOM, 8);
+    let mut again = Harness::accepted(&newest.listener);
+    let mut last = Harness::accepted(&later.listener);
+    let started = harness.snapshot().unwrap();
+    assert!(job(&started, "newest").started_at_ms <= job(&started, "later").started_at_ms);
+    assert!(fs::metadata(&newest.events).unwrap().len() > 0);
+    again.write_all(b"F").unwrap();
+    last.write_all(b"F").unwrap();
+    assert!(finished(later.client).status.success());
+
+    assert_eq!(runs(&newest), 2);
+    let output = finished(newest.client);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let steps = [
+        "bazelqueue: started ",
+        "back to the queue: the Mac ran out of memory",
+        "bazelqueue: queued ",
+        "bazelqueue: started ",
+        "bazelqueue: finished ",
+    ];
+    let mut lines = stderr.lines();
+    for step in steps {
+        assert!(
+            lines.any(|line| line.contains(step)),
+            "missing {step}: {stderr}"
+        );
+    }
+    assert!(
+        stderr.contains(" exit=0") && stderr.contains(" sent_back=1 (out of memory) discarded="),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_spike_of_critical_pressure_and_a_lone_build_stop_nothing() {
+    let mut harness = Harness::new(2);
+    let mut memory = Memory::new(&mut harness);
+    let (older, mut first, newest, mut second) = two_running(&mut harness);
+    memory.read(&mut harness, RUNNING_OUT, 12);
+    memory.read(&mut harness, 2, 20);
+    memory.read(&mut harness, RUNNING_OUT, 12);
+    second.write_all(b"F").unwrap();
+    assert!(finished(newest.client).status.success());
+    harness.wait(|s| job(s, "newest").terminal());
+    let alone = memory.read(&mut harness, RUNNING_OUT, 40);
+    assert_eq!(job(&alone, "older").state, "running");
+    assert!(alone.jobs.iter().all(|job| job.sent_back.is_never()));
+    first.write_all(b"F").unwrap();
+    assert!(finished(older.client).status.success());
+}
+
+#[test]
+fn a_build_still_stopping_keeps_its_reservation_and_a_cancel_ends_it_there() {
+    let mut harness = Harness::new(2);
+    let mut memory = Memory::new(&mut harness);
+    survives_interrupt(&harness, "newest");
+    let (older, mut first, newest, mut second) = two_running(&mut harness);
+    memory.read(&mut harness, RUNNING_OUT, 15);
+    harness.wait(|s| matches!(job(s, "newest").sent_back, SentBack::Stopping(_)));
+    let stopping = memory.read(&mut harness, RUNNING_OUT, 16);
+    if matches!(job(&stopping, "newest").sent_back, SentBack::Stopping(_)) {
+        assert!(job(&stopping, "newest").holds_build_capacity());
+        assert!(
+            job(&stopping, "older").sent_back.is_never(),
+            "a second build was stopped before the first had"
+        );
+    }
+    let id = job(&stopping, "newest").request.id.clone();
+    assert!(
+        harness
+            .command()
+            .args(["cancel", &id])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _ = second.write_all(b"I");
+    let done = harness.wait(|s| job(s, "newest").terminal());
+    assert!(
+        matches!(job(&done, "newest").code, Some(8 | 130 | 137)),
+        "{:?}",
+        job(&done, "newest")
+    );
+    assert_eq!(runs(&newest), 1);
+    assert!(!finished(newest.client).status.success());
+    first.write_all(b"F").unwrap();
+    assert!(finished(older.client).status.success());
+}
+
+#[test]
+fn a_returned_build_cancelled_in_the_queue_never_runs_again() {
+    let mut harness = Harness::new(2);
+    let mut memory = Memory::new(&mut harness);
+    let (older, mut first, newest, _stopped) = two_running(&mut harness);
+    memory.read(&mut harness, RUNNING_OUT, 15);
+    harness.wait(|s| job(s, "newest").state == "queued");
+    platform::signal_pid(newest.client.id(), libc::SIGINT);
+    harness.wait(|s| job(s, "newest").terminal());
+    first.write_all(b"F").unwrap();
+    assert!(finished(older.client).status.success());
+    memory.read(&mut harness, WITH_ROOM, 8);
+    assert_eq!(runs(&newest), 1);
+    assert_eq!(finished(newest.client).status.signal(), Some(libc::SIGINT));
+}
+
+#[test]
+fn a_guardian_that_dies_while_its_build_stops_leaves_the_reservation_until_it_has() {
+    let mut harness = Harness::new(2);
+    let mut memory = Memory::new(&mut harness);
+    survives_interrupt(&harness, "newest");
+    let (older, mut first, newest, mut second) = two_running(&mut harness);
+    memory.read(&mut harness, RUNNING_OUT, 15);
+    let stopping = harness.wait(|s| matches!(job(s, "newest").sent_back, SentBack::Stopping(_)));
+    platform::signal_pid(job(&stopping, "newest").request.owner.pid, libc::SIGKILL);
+    let orphan = harness.wait(|s| job(s, "newest").state == "quarantined");
+    assert!(job(&orphan, "newest").holds_build_capacity());
+    second.write_all(b"I").unwrap();
+    let client = job(&orphan, "newest").child.clone().unwrap();
+    until(|| !platform::alive(&client));
+    // Its Bazel server is this test's own process, which recovery cannot verify.
+    let unverified = memory.read(&mut harness, WITH_ROOM, 8);
+    assert!(job(&unverified, "newest").holds_build_capacity());
+    assert_eq!(runs(&newest), 1);
+    first.write_all(b"F").unwrap();
+    assert!(finished(older.client).status.success());
+    assert!(!finished(newest.client).status.success());
+}
+
+#[test]
+fn a_coordinator_restarted_while_a_build_stops_still_takes_it_back() {
+    let mut harness = Harness::new(2);
+    let mut memory = Memory::new(&mut harness);
+    survives_interrupt(&harness, "newest");
+    let (older, mut first, newest, mut second) = two_running(&mut harness);
+    memory.read(&mut harness, RUNNING_OUT, 15);
+    harness.wait(|s| matches!(job(s, "newest").sent_back, SentBack::Stopping(_)));
+    harness.daemon.kill().unwrap();
+    harness.daemon.wait().unwrap();
+    second.write_all(b"I").unwrap();
+    harness.wait(|s| {
+        job(s, "newest").state == "queued"
+            && matches!(job(s, "newest").sent_back, SentBack::Done(_))
+    });
+    first.write_all(b"F").unwrap();
+    assert!(finished(older.client).status.success());
+    memory.read(&mut harness, WITH_ROOM, 8);
+    let mut again = Harness::accepted(&newest.listener);
+    again.write_all(b"F").unwrap();
+    assert_eq!(runs(&newest), 2);
+    assert!(finished(newest.client).status.success());
+}
+
+#[test]
+fn each_build_goes_back_once_however_long_the_shortage_lasts() {
+    let mut harness = Harness::new(2);
+    let mut memory = Memory::new(&mut harness);
+    let (older, _first, newest, _second) = two_running(&mut harness);
+    let mut again = Vec::new();
+    for (name, build) in [("newest", &newest), ("older", &older)] {
+        memory.read(&mut harness, RUNNING_OUT, 15);
+        harness.wait(|s| matches!(job(s, name).sent_back, SentBack::Done(_)));
+        memory.read(&mut harness, WITH_ROOM, 8);
+        again.push(Harness::accepted(&build.listener));
+        harness.wait(|s| job(s, name).state == "running");
+    }
+    let still = memory.read(&mut harness, RUNNING_OUT, 40);
+    for name in ["older", "newest"] {
+        assert_eq!(job(&still, name).state, "running");
+        assert!(matches!(job(&still, name).sent_back, SentBack::Done(_)));
+    }
+    for stream in &mut again {
+        stream.write_all(b"F").unwrap();
+    }
+    for build in [older, newest] {
+        assert_eq!(runs(&build), 2);
+        assert!(finished(build.client).status.success());
+    }
+}
+
+/// What a program following an event file sees: how often it shrank, and each invocation
+/// and end it read.
+fn follow(events: &Path, done: &std::sync::atomic::AtomicBool) -> Vec<String> {
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    let mut offset = 0;
+    loop {
+        let last = done.load(std::sync::atomic::Ordering::SeqCst);
+        let text = fs::read(events).unwrap_or_default();
+        if text.len() < offset {
+            seen.push(format!("shrank to {}", text.len()));
+            eprintln!(
+                "{:?} shrank from {offset} to {}",
+                started.elapsed(),
+                text.len()
+            );
+            offset = 0;
+        }
+        while let Some(length) = text[offset..].iter().position(|byte| *byte == b'\n') {
+            let event: serde_json::Value =
+                serde_json::from_slice(&text[offset..offset + length]).unwrap();
+            offset += length + 1;
+            if let Some(name) = event.pointer("/finished/exitCode/name") {
+                seen.push(format!("finished {}", name.as_str().unwrap()));
+            } else if event.get("started").is_some() {
+                seen.push("started".into());
+            }
+            if event.get("started").is_some() || event.get("finished").is_some() {
+                eprintln!("{:?} {}", started.elapsed(), seen.last().unwrap());
+            }
+        }
+        if last {
+            return seen;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+#[ignore = "requires BAZELQUEUE_TEST_BAZEL; real Bazel sent back to the queue and run again"]
+fn native_test_sent_back_keeps_its_passed_tests_and_empties_its_event_file() {
+    let mut harness = Harness::new(2);
+    let mut memory = Memory::new(&mut harness);
+    native_workspace(&harness, "");
+    let mut listeners = Vec::new();
+    for label in ["older", "newest"] {
+        let workspace = harness.root.path().join(label);
+        fs::create_dir(&workspace).unwrap();
+        for file in ["MODULE.bazel", "MODULE.bazel.lock", ".bazelversion"] {
+            fs::copy(
+                harness.root.path().join("workspace").join(file),
+                workspace.join(file),
+            )
+            .unwrap();
+        }
+        let socket = harness.sockets.path().join(format!("{label}.sock"));
+        listeners.push(UnixListener::bind(&socket).unwrap());
+        fs::write(
+            workspace.join("script_test.bzl"),
+            "def _impl(ctx):\n    out = ctx.actions.declare_file(ctx.label.name + \".sh\")\n    ctx.actions.write(out, \"#!/bin/sh\\n\" + ctx.attr.run, is_executable = True)\n    return [DefaultInfo(executable = out)]\n\nscript_test = rule(_impl, test = True, attrs = {\"run\": attr.string()})\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join("BUILD.bazel"),
+            format!(
+                "load(\":script_test.bzl\", \"script_test\")\nscript_test(name=\"quick\", run=\"true\")\nscript_test(name=\"held\", tags=[\"local\"], run=\"exec {} hold {}\")\n",
+                env!("CARGO_BIN_EXE_fixture-backend"),
+                socket.display()
+            ),
+        )
+        .unwrap();
+    }
+    let events = harness.root.path().join("events.json");
+    let run = |harness: &Harness, label: &str| {
+        let mut args = native_args(harness, "test");
+        args.extend(["//:quick".into(), "//:held".into()]);
+        if label == "newest" {
+            args.push(format!("--build_event_json_file={}", events.display()).into());
+        }
+        native_command(harness, args)
+            .current_dir(harness.root.path().join(label))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let older = run(&harness, "older");
+    let mut first = Harness::accepted(&listeners[0]);
+    let newest = run(&harness, "newest");
+    let reader = {
+        let (events, done) = (events.clone(), done.clone());
+        std::thread::spawn(move || follow(&events, &done))
+    };
+    let _stopped = Harness::accepted(&listeners[1]);
+    until(|| {
+        fs::read_to_string(&events).is_ok_and(|text| {
+            text.lines().any(|line| {
+                line.contains("\"testResult\":{\"label\":\"//:quick\"") && line.contains("PASSED")
+            })
+        })
+    });
+    memory.read(&mut harness, RUNNING_OUT, 15);
+    harness.wait(|s| job(s, "newest").state == "queued");
+    assert_eq!(fs::metadata(&events).unwrap().len(), 0);
+    first.write_all(b"F").unwrap();
+    assert!(finished(older).status.success());
+    memory.read(&mut harness, WITH_ROOM, 8);
+    let mut again = Harness::accepted(&listeners[1]);
+    again.write_all(b"F").unwrap();
+    let output = finished(newest);
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        reader.join().unwrap(),
+        [
+            "started",
+            "finished INTERRUPTED",
+            "shrank to 0",
+            "started",
+            "finished SUCCESS"
+        ],
+        "{stderr}"
+    );
+    let end = harness.wait(|s| job(s, "newest").terminal());
+    let summary = bazelqueue::summary::load(&harness.paths, &job(&end, "newest").request.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!((summary.tests_total, summary.tests_cached), (2, 1));
+    assert_eq!(summary.sent_back, 1);
+    eprintln!("{stderr}");
 }

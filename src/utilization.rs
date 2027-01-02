@@ -29,6 +29,13 @@ pub struct Hour {
     pub reserved_mib: u64,
     #[serde(default)]
     pub peak_mib: u64,
+    /// Builds sent back to the queue because memory ran out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sent_back: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +56,7 @@ pub struct Day {
     pub measured_runs: u64,
     pub reserved_mib: u64,
     pub peak_mib: u64,
+    pub sent_back: u64,
 }
 
 impl Day {
@@ -61,6 +69,7 @@ impl Day {
             day.measured_runs += hour.measured_runs;
             day.reserved_mib += hour.reserved_mib;
             day.peak_mib += hour.peak_mib;
+            day.sent_back += hour.sent_back;
         }
         day
     }
@@ -96,6 +105,12 @@ impl Day {
                 self.measured_runs,
                 self.reserved_mib / self.measured_runs,
                 self.peak_mib / self.measured_runs
+            ));
+        }
+        if self.sent_back > 0 {
+            parts.push(format!(
+                "sent back to the queue for lack of memory: {}",
+                self.sent_back
             ));
         }
         (!parts.is_empty()).then(|| format!("Last 24 h | {}", parts.join(" | ")))
@@ -153,6 +168,9 @@ impl Utilization {
         hour.reserved_mib += reserved_mib;
         hour.peak_mib += peak_mib;
     }
+    pub fn record_sent_back(&mut self, unix_ms: u64) {
+        self.hour(unix_ms / 3_600_000 * 3_600_000).sent_back += 1;
+    }
     fn hour(&mut self, start: u64) -> &mut Hour {
         match self
             .hours
@@ -196,6 +214,18 @@ mod tests {
             waiting: BTreeMap::new(),
         }
     }
+    #[test]
+    fn builds_sent_back_are_counted_over_the_day() {
+        let mut usage = Utilization::default();
+        usage.record_sent_back(3_599_000);
+        usage.record_sent_back(3_601_000);
+        assert_eq!(usage.hours.len(), 2);
+        assert_eq!(
+            Day::of(&usage.hours).describe().unwrap(),
+            "Last 24 h | sent back to the queue for lack of memory: 2"
+        );
+    }
+
     #[test]
     fn waits_add_up_per_job_and_reason_and_runs_keep_reserved_beside_measured() {
         let mut usage = Utilization::default();
