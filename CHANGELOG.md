@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.25](https://github.com/bitomule/bazelqueue/compare/v0.1.24...v0.1.25) - 2027-01-02
+
+### Added
+
+- send the newest build back to the queue when memory runs out ([#82](https://github.com/bitomule/bazelqueue/pull/82))
+- admit builds by the memory the Mac has now ([#81](https://github.com/bitomule/bazelqueue/pull/81))
+
+### Fixed
+
+- stop holding the queue for shells running the replaced shim ([#79](https://github.com/bitomule/bazelqueue/pull/79))
+
 ### Removed
 
 - the search for shells running the script that bazelqueue replaced: such a shell, or a process list that could not be read, no longer holds the queue. The `legacy_draining` wait kind, the `legacy` field of `status --json` and the `track-legacy` request go with it
