@@ -1779,14 +1779,7 @@ fn an_up_to_date_build_starts_at_once_while_the_queue_is_full() {
 
     fs::write(fresh.join("check"), "1").unwrap();
     let key = estimate_key(&harness, "fresh");
-    // Busy enough to start nothing beside the running build, while checks go on.
-    let busy_mac = serde_json::json!({"pressure":1,"total_mib":65536,"available_mib":9000,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":0,"disk_free_mib":1048576,"load_per_cpu":7.0});
-    platform::atomic_write(
-        &harness.paths.root.join("resources.json"),
-        &serde_json::to_vec(&busy_mac).unwrap(),
-    )
-    .unwrap();
-    harness.wait(|s| s.resources.as_ref().and_then(|r| r.limit) == Some(Limit::Busy));
+    keep_the_mac_busy(&mut harness);
     for wall in [300.0, 300.0] {
         bazelqueue::estimate::record_wall(&harness.paths.root, &key, wall).unwrap();
         bazelqueue::estimate::record(&harness.paths.root, &key, 9000).unwrap();
@@ -1826,6 +1819,17 @@ fn an_up_to_date_build_starts_at_once_while_the_queue_is_full() {
         ["run", "check", "run", "check", "run", "run"],
         "no fast lane slots means no check"
     );
+}
+
+/// Starts nothing beside the running build, while up-to-date checks go on.
+fn keep_the_mac_busy(harness: &mut Harness) {
+    let sample = serde_json::json!({"pressure":1,"total_mib":65536,"available_mib":9000,"swap_in_bytes":0,"swap_out_bytes":0,"swap_used_mib":0,"disk_free_mib":1048576,"load_per_cpu":7.0});
+    platform::atomic_write(
+        &harness.paths.root.join("resources.json"),
+        &serde_json::to_vec(&sample).unwrap(),
+    )
+    .unwrap();
+    harness.wait(|s| s.resources.as_ref().and_then(|r| r.limit) == Some(Limit::Busy));
 }
 
 fn estimate_key(harness: &Harness, name: &str) -> String {
@@ -2193,6 +2197,7 @@ fn native_up_to_date_build_skips_a_full_queue_and_an_edited_one_waits() {
     let invocation =
         bazelqueue::bazel::inspect(args, &workspace, &Config::load(&harness.paths).unwrap());
     let key = bazelqueue::estimate::key(&invocation, &workspace);
+    keep_the_mac_busy(&mut harness);
     for wall in [300.0, 300.0] {
         bazelqueue::estimate::record_wall(&harness.paths.root, &key, wall).unwrap();
         bazelqueue::estimate::record(&harness.paths.root, &key, 9000).unwrap();
