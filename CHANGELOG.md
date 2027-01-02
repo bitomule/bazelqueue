@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.27](https://github.com/bitomule/bazelqueue/compare/v0.1.26...v0.1.27) - 2027-01-02
+
+### Added
+
+- start builds for as long as the Mac copes ([#86](https://github.com/bitomule/bazelqueue/pull/86))
+
 ### Changed
 
 - builds start one after another for as long as the Mac copes: the next one waits while load or swap traffic is high, and for 30 seconds after the last one started
