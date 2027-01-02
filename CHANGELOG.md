@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.26](https://github.com/bitomule/bazelqueue/compare/v0.1.25...v0.1.26) - 2027-01-02
+
+### Fixed
+
+- send the newest build back when the Mac only moves memory in and out of swap ([#85](https://github.com/bitomule/bazelqueue/pull/85))
+- replace a coordinator whose status names a limit this version lacks ([#83](https://github.com/bitomule/bazelqueue/pull/83))
+
 ## [0.1.25](https://github.com/bitomule/bazelqueue/compare/v0.1.24...v0.1.25) - 2027-01-02
 
 ### Added
