@@ -298,10 +298,12 @@ pub fn waiting(
         (WaitKind::Maintenance, "workspace is busy".into())
     } else if capacity.pressure == Pressure::Held {
         limited()
-    } else if jobs
-        .iter()
-        .any(|other| other.holds_capacity() && other.request.shares_lane(&job.request))
-    {
+    } else if jobs.iter().any(|other| {
+        other.holds_capacity()
+            && (other.request.lane == job.request.lane
+                // Until it is prepared, which output base it uses is not known.
+                || !job.request.prepared && other.request.shares_lane(&job.request))
+    }) {
         (WaitKind::WorkspaceBusy, "workspace is busy".into())
     } else if !capacity.pressure.adds_builds() && jobs.iter().any(Job::holds_metered_capacity) {
         limited()
@@ -585,10 +587,11 @@ mod tests {
         }
     }
     #[test]
-    fn a_build_says_its_workspace_is_busy_when_another_output_base_of_it_builds() {
+    fn a_build_not_prepared_yet_says_its_workspace_is_busy_while_another_one_builds_there() {
         let mut jobs = vec![job(1, "a", 1536, "running"), job(2, "b", 1536, "queued")];
         jobs[1].request.workspace = jobs[0].request.workspace.clone();
-        assert!(eligible(&jobs, &plenty()).is_empty());
+        assert_eq!(why(&jobs[1], &jobs, &plenty()), "waiting for its turn");
+        jobs[1].request.prepared = false;
         assert_eq!(why(&jobs[1], &jobs, &plenty()), "workspace is busy");
     }
     #[test]

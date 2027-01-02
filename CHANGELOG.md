@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- a build that waits for another one in its own workspace says so, also when their output bases differ
+- a build that waits for another one in its own workspace says so from the start, not only once it is prepared
 
 ### Removed
 
