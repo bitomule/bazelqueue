@@ -1,4 +1,5 @@
 pub mod bazel;
+pub mod brake;
 pub mod config;
 pub mod coordinator;
 pub mod estimate;

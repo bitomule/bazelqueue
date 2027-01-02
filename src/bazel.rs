@@ -311,10 +311,40 @@ pub enum EventFile {
     Unavailable,
 }
 
+const EVENT_JSON: &str = "--build_event_json_file";
+
 pub fn event_file(invocation: &Invocation, cwd: &Path, home: Option<&Path>) -> EventFile {
     if !invocation.managed {
         return EventFile::Unavailable;
     }
+    event_file_of(EVENT_JSON, invocation, cwd, home)
+}
+
+/// The caller's own event files, whatever their format, that a run writes.
+pub fn caller_event_files(
+    invocation: &Invocation,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    [
+        EVENT_JSON,
+        "--build_event_binary_file",
+        "--build_event_text_file",
+    ]
+    .into_iter()
+    .filter_map(|flag| match event_file_of(flag, invocation, cwd, home) {
+        EventFile::Caller(path) => Some(path),
+        EventFile::Owned | EventFile::Unavailable => None,
+    })
+    .collect()
+}
+
+fn event_file_of(
+    flag: &str,
+    invocation: &Invocation,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> EventFile {
     let start = invocation.command_index.map_or(0, |index| index + 1);
     let args = &invocation.args[start..];
     for (index, arg) in args.iter().enumerate() {
@@ -322,10 +352,11 @@ pub fn event_file(invocation: &Invocation, cwd: &Path, home: Option<&Path>) -> E
             break;
         }
         let text = arg.to_string_lossy();
-        let value = if text == "--build_event_json_file" {
+        let value = if text == flag {
             args.get(index + 1).map(PathBuf::from)
         } else {
-            text.strip_prefix("--build_event_json_file=")
+            text.strip_prefix(flag)
+                .and_then(|rest| rest.strip_prefix('='))
                 .map(PathBuf::from)
         };
         if let Some(value) = value {
@@ -350,7 +381,7 @@ pub fn event_file(invocation: &Invocation, cwd: &Path, home: Option<&Path>) -> E
     let command = invocation.command.as_deref().unwrap_or_default();
     let mut chosen = RcEventFile::Unset;
     for file in &rc_files {
-        chosen = chosen.then(rc_event_file(file, &workspace, cwd, command, 0));
+        chosen = chosen.then(rc_event_file(flag, file, &workspace, cwd, command, 0));
     }
     match chosen {
         RcEventFile::Unset => EventFile::Owned,
@@ -389,6 +420,7 @@ fn rc_section_applies(section: &str, command: &str) -> bool {
 }
 
 fn rc_event_file(
+    flag: &str,
     file: &Path,
     workspace: &Path,
     cwd: &Path,
@@ -413,6 +445,7 @@ fn rc_event_file(
                     .trim_matches('"')
                     .replace("%workspace%", &workspace.to_string_lossy());
                 chosen = chosen.then(rc_event_file(
+                    flag,
                     &file.parent().unwrap_or(workspace).join(path),
                     workspace,
                     cwd,
@@ -422,7 +455,7 @@ fn rc_event_file(
             }
             continue;
         }
-        if !line.contains("build_event_json_file") {
+        if !line.contains(flag) {
             continue;
         }
         let mut words = line.split_whitespace();
@@ -432,9 +465,10 @@ fn rc_event_file(
         }
         let words: Vec<&str> = words.collect();
         let value = words.iter().enumerate().find_map(|(index, word)| {
-            word.strip_prefix("--build_event_json_file=")
+            word.strip_prefix(flag)
+                .and_then(|rest| rest.strip_prefix('='))
                 .or_else(|| {
-                    (*word == "--build_event_json_file")
+                    (*word == flag)
                         .then(|| words.get(index + 1).copied())
                         .flatten()
                 })
@@ -457,7 +491,7 @@ pub fn with_event_file(mut args: Vec<OsString>, file: &Path) -> Vec<OsString> {
         .iter()
         .position(|arg| arg == "--")
         .unwrap_or(args.len());
-    let mut flag = OsString::from("--build_event_json_file=");
+    let mut flag = OsString::from(format!("{EVENT_JSON}="));
     flag.push(file);
     args.insert(position, flag);
     args

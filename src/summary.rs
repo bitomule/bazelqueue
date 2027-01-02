@@ -61,6 +61,12 @@ pub struct Summary {
     /// Present when bazelqueue cut the job because it stopped progressing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall: Option<crate::stall::Stall>,
+    /// Times bazelqueue stopped the build and queued it again because memory ran out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sent_back: u32,
+    /// How long those stopped runs took; `ran_ms` is the final one alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_back_ran_ms: Option<u64>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -330,6 +336,13 @@ impl Summary {
             duration(self.queued_ms),
             duration(self.ran_ms),
         );
+        if let Some(discarded) = self.sent_back_ran_ms {
+            first.push_str(&format!(
+                " sent_back={} (out of memory) discarded={}",
+                self.sent_back,
+                duration(discarded)
+            ));
+        }
         if let Some(reason) = &self.reason {
             first.push_str(&format!(" reason={reason}"));
         }

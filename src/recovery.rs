@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Recovery policy has no OS, store, spawning or wall-clock dependencies.
 use crate::{
+    brake::SentBack,
     protocol::Job,
     stall::{self, Stall},
 };
@@ -134,6 +135,9 @@ pub fn record_finish(job: &mut Job, code: i32, stopped: bool, reason: Option<Str
         return;
     }
     job.code = Some(code);
+    if matches!(job.sent_back, SentBack::Stopping(_)) {
+        job.sent_back = SentBack::Never;
+    }
     if code != stall::EXIT_CODE {
         job.stall = None;
     }

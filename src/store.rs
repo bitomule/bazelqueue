@@ -62,6 +62,7 @@ impl Store {
             fast: Default::default(),
             progress: None,
             stall: None,
+            sent_back: Default::default(),
             queued_at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()

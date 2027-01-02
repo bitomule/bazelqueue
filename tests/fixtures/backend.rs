@@ -47,6 +47,16 @@ fn bazel(state: &Path, arguments: &[String]) {
         );
     }
     record("run");
+    if let Some(events) = arguments
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--build_event_json_file="))
+    {
+        fs::write(events, "{\"id\":{\"buildFinished\":{}}}\n").unwrap();
+    }
+    if state.join("ignore_interrupt").exists() {
+        // SAFETY: ignoring a signal installs no handler.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+    }
     if arguments.iter().any(|arg| arg == "run") {
         let hold = fs::read_to_string(state.join("hold")).ok();
         match arguments
@@ -63,6 +73,9 @@ fn bazel(state: &Path, arguments: &[String]) {
         connection.write_all(b"R").unwrap();
         let mut release = [0; 1];
         connection.read_exact(&mut release).unwrap();
+        if release == *b"I" {
+            process::exit(8);
+        }
     }
 }
 

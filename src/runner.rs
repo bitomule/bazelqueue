@@ -4,7 +4,8 @@ use crate::{
     config::{Config, Paths},
     coordinator, estimate, platform,
     protocol::{
-        self, Admission, Budget, Event, Message, NativeServer, Priority, Progress, Request,
+        self, Admission, Budget, Estimate, Event, Message, NativeServer, Priority, Progress,
+        Request,
     },
     stall::{self, Stall},
     summary,
@@ -70,9 +71,9 @@ pub async fn frontend(
     let mut continuation = signal(SignalKind::from_raw(libc::SIGCONT))?;
     let result = loop {
         tokio::select! {
-            result=child.wait()=>break result?,
-            _=terminate.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGTERM)},
-            _=interrupt.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGINT)},
+        result=child.wait()=>break result?,
+        _=terminate.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGTERM)},
+        _=interrupt.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGINT)},
         _=hangup.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGHUP)},
         _=continuation.recv()=>if let Some(pid)=child.id() {platform::signal_pid(pid,libc::SIGCONT)},
         }
@@ -95,10 +96,10 @@ async fn registration(paths: &Paths, request: &Request) -> Result<protocol::Fram
 
 /// Notices must never abort a guardian whose caller closed its stderr.
 macro_rules! report {
-    ($($argument:tt)*) => {{
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), $($argument)*);
-    }};
+($($argument:tt)*) => {{
+use std::io::Write;
+let _ = writeln!(std::io::stderr(), $($argument)*);
+}};
 }
 
 /// Queue notices for one request. Off a terminal (agents, redirected logs) the
@@ -135,6 +136,17 @@ impl Notices {
             queued: None,
             fast_lane: false,
             reason: None,
+        }
+    }
+    /// The one line a caller sees when its build stops and waits again.
+    fn sent_back(&mut self) {
+        self.queued = None;
+        self.reason = None;
+        if !self.quiet {
+            report!(
+                "bazelqueue: sent {} back to the queue: the Mac ran out of memory; this call keeps waiting and runs the build again, and Bazel's cache keeps the tests that already passed",
+                self.id
+            );
         }
     }
     fn lines(&mut self, event: &Event, now: Instant) -> Vec<String> {
@@ -197,7 +209,12 @@ struct Ledger {
     id: String,
     command: String,
     workspace: String,
-    registered: Instant,
+    /// Since when the request waits: its registration, or its return to the queue.
+    waiting_since: Instant,
+    /// What it waited before it was sent back.
+    waited: Duration,
+    sent_back: u32,
+    discarded: Duration,
     registered_at: SystemTime,
     targets: Vec<String>,
     flags: Vec<String>,
@@ -259,18 +276,72 @@ impl Ledger {
             failures: parsed.map(|events| events.failures).unwrap_or_default(),
             targets: self.targets.clone(),
             flags: self.flags.clone(),
-            queued_ms: self
-                .granted
-                .unwrap_or(now)
-                .duration_since(self.registered)
-                .as_millis() as u64,
+            queued_ms: (self.waited
+                + self
+                    .granted
+                    .unwrap_or(now)
+                    .duration_since(self.waiting_since))
+            .as_millis() as u64,
             ran_ms: self
                 .granted
                 .map_or(0, |granted| now.duration_since(granted).as_millis() as u64),
             fast_lane: self.fast_lane,
             stall: self.stall,
+            sent_back: self.sent_back,
+            sent_back_ran_ms: (self.sent_back > 0).then_some(self.discarded.as_millis() as u64),
         }
     }
+    /// Starts the account again without losing what the stopped run took.
+    fn send_back(&mut self, now: Instant) {
+        if let Some(granted) = self.granted.take() {
+            self.waited += granted.duration_since(self.waiting_since);
+            self.discarded += now.duration_since(granted);
+        }
+        self.waiting_since = now;
+        self.sent_back += 1;
+        if let Some((path, true)) = self.events.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Bazel empties its event files when it starts again. Until then a reader must not find
+/// the stopped run's `buildFinished`, which would read as the end of this call.
+fn empty_event_files(files: &[PathBuf], written_since: SystemTime) {
+    for path in files {
+        let written_by_this_run = !path.starts_with("/dev")
+            && fs::metadata(path).is_ok_and(|metadata| {
+                metadata.is_file()
+                    && metadata
+                        .modified()
+                        .is_ok_and(|modified| modified >= written_since)
+            });
+        if written_by_this_run
+            && let Err(error) = fs::OpenOptions::new().write(true).truncate(true).open(path)
+        {
+            report!(
+                "bazelqueue: {} still holds the events of the stopped run: {error}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Whether no Bazel server of the workspace is running a command.
+async fn servers_idle(workspace: &str) -> bool {
+    let outcome = async {
+        for server in platform::bazel_servers(workspace)? {
+            if !crate::native_server::idle(&server).await? {
+                return Ok::<_, anyhow::Error>(false);
+            }
+        }
+        Ok(true)
+    };
+    timeout(Duration::from_secs(4), outcome)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false)
 }
 
 async fn owned_executor(
@@ -529,7 +600,10 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
         id: id.clone(),
         command: request.command.clone(),
         workspace: request.workspace.clone(),
-        registered: Instant::now(),
+        waiting_since: Instant::now(),
+        waited: Duration::ZERO,
+        sent_back: 0,
+        discarded: Duration::ZERO,
         registered_at: SystemTime::now(),
         targets,
         flags,
@@ -544,300 +618,357 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
     let mut stream = registration(&paths, &request).await?;
     let mut server = None;
     let mut hooks_ran = false;
-    loop {
-        let event = tokio::select! {
+    'queued: loop {
+        let requested;
+        loop {
+            let event = tokio::select! {
             event=protocol::receive::<_,Event>(&mut stream)=>event,
             _=frontend.read(&mut eof)=>{finish(&paths,&ledger,130,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGINT));},
             _=interrupt.recv()=>{finish(&paths,&ledger,130,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGINT));},
             _=terminate.recv()=>{finish(&paths,&ledger,143,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGTERM));},
             _=hangup.recv()=>{finish(&paths,&ledger,129,true,&mut stream).await?;return Ok(ExitStatus::from_raw(libc::SIGHUP));},
-        };
-        let event = match event {
-            Ok(event) => event,
-            Err(_) => {
-                eprintln!("bazelqueue: reconnecting to coordinator");
-                stream = registration(&paths, &request).await?;
-                continue;
-            }
-        };
-        notices.show(&event);
-        match event {
-            Event::Prepare | Event::Check { .. } => {
-                let check = match &event {
-                    Event::Check { budget } => Some(budget.clone()),
-                    _ => None,
-                };
-                if !run_hooks(
-                    &config,
-                    &paths,
-                    &request,
-                    &mut stream,
-                    &mut frontend,
-                    "preparing",
-                )
-                .await?
-                {
-                    finish(&paths, &ledger, 130, true, &mut stream).await?;
-                    return Ok(ExitStatus::from_raw(libc::SIGINT));
+            };
+            let event = match event {
+                Ok(event) => event,
+                Err(_) => {
+                    eprintln!("bazelqueue: reconnecting to coordinator");
+                    stream = registration(&paths, &request).await?;
+                    continue;
                 }
-                hooks_ran = true;
-                if !generic {
-                    server = match probe(&paths, &request, &mut stream, &backend, &invocation).await
-                    {
-                        Ok(Preparation::Ready(server)) => server,
-                        Ok(Preparation::Cancelled) => {
-                            finish(&paths, &ledger, 130, true, &mut stream).await?;
-                            return Ok(ExitStatus::from_raw(libc::SIGINT));
-                        }
-                        Ok(Preparation::Busy) => {
-                            protocol::send(&mut stream, &Message::Defer).await?;
-                            continue;
-                        }
-                        Err(_) => None,
+            };
+            notices.show(&event);
+            match event {
+                Event::Prepare | Event::Check { .. } => {
+                    let check = match &event {
+                        Event::Check { budget } => Some(budget.clone()),
+                        _ => None,
                     };
-                    if invocation.managed
-                        && !server.as_ref().is_some_and(|server| {
-                            matches!(server.version.as_str(), "8.4.2" | "9.2.0")
-                        })
+                    if !run_hooks(
+                        &config,
+                        &paths,
+                        &request,
+                        &mut stream,
+                        &mut frontend,
+                        "preparing",
+                    )
+                    .await?
                     {
-                        invocation.managed = false;
-                        request.budget = config.budget(false);
+                        finish(&paths, &ledger, 130, true, &mut stream).await?;
+                        return Ok(ExitStatus::from_raw(libc::SIGINT));
                     }
-                    if let Some(server) = &server {
-                        request.lane = server.output_base.clone();
-                        ledger.lane = Some(PathBuf::from(&server.output_base));
-                    }
-                }
-                let up_to_date = if let Some(budget) = check {
-                    if !invocation.managed || !bazel::checkable(&invocation) {
-                        Some(false)
-                    } else if request.predicted_cheap {
-                        Some(true)
-                    } else {
-                        match up_to_date(
-                            &paths,
-                            &request,
-                            &mut stream,
-                            &backend,
-                            &invocation,
-                            &budget,
-                            &config,
-                        )
-                        .await?
+                    hooks_ran = true;
+                    if !generic {
+                        server = match probe(&paths, &request, &mut stream, &backend, &invocation)
+                            .await
                         {
-                            Some(passed) => Some(passed),
-                            None => {
+                            Ok(Preparation::Ready(server)) => server,
+                            Ok(Preparation::Cancelled) => {
                                 finish(&paths, &ledger, 130, true, &mut stream).await?;
                                 return Ok(ExitStatus::from_raw(libc::SIGINT));
                             }
+                            Ok(Preparation::Busy) => {
+                                protocol::send(&mut stream, &Message::Defer).await?;
+                                continue;
+                            }
+                            Err(_) => None,
+                        };
+                        if invocation.managed
+                            && !server.as_ref().is_some_and(|server| {
+                                matches!(server.version.as_str(), "8.4.2" | "9.2.0")
+                            })
+                        {
+                            invocation.managed = false;
+                            request.budget = config.budget(false);
+                        }
+                        if let Some(server) = &server {
+                            request.lane = server.output_base.clone();
+                            ledger.lane = Some(PathBuf::from(&server.output_base));
                         }
                     }
-                } else {
-                    None
-                };
-                ledger.fast_lane = up_to_date == Some(true);
-                notices.fast_lane = ledger.fast_lane;
-                request.prepared = true;
-                request.budget = estimate::budget(&config, &invocation, &history)
-                    .filter(|_| !generic)
-                    .unwrap_or_else(|| {
-                        config.request_budget(request.admission(), invocation.managed)
-                    });
-                protocol::send(
-                    &mut stream,
-                    &Message::Prepared {
-                        lane: request.lane.clone(),
-                        server: server.clone(),
-                        budget: request.budget.clone(),
-                        up_to_date,
-                    },
-                )
-                .await?;
+                    let up_to_date = if let Some(budget) = check {
+                        if !invocation.managed || !bazel::checkable(&invocation) {
+                            Some(false)
+                        } else if request.predicted_cheap {
+                            Some(true)
+                        } else {
+                            match up_to_date(
+                                &paths,
+                                &request,
+                                &mut stream,
+                                &backend,
+                                &invocation,
+                                &budget,
+                                &config,
+                            )
+                            .await?
+                            {
+                                Some(passed) => Some(passed),
+                                None => {
+                                    finish(&paths, &ledger, 130, true, &mut stream).await?;
+                                    return Ok(ExitStatus::from_raw(libc::SIGINT));
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    ledger.fast_lane = up_to_date == Some(true);
+                    notices.fast_lane = ledger.fast_lane;
+                    request.prepared = true;
+                    request.budget = estimate::budget(&config, &invocation, &history)
+                        .filter(|_| !generic)
+                        .unwrap_or_else(|| {
+                            config.request_budget(request.admission(), invocation.managed)
+                        });
+                    protocol::send(
+                        &mut stream,
+                        &Message::Prepared {
+                            lane: request.lane.clone(),
+                            server: server.clone(),
+                            budget: request.budget.clone(),
+                            up_to_date,
+                        },
+                    )
+                    .await?;
+                }
+                Event::Grant { budget } => {
+                    requested = std::mem::replace(&mut request.budget, budget);
+                    ledger.granted = Some(Instant::now());
+                    break;
+                }
+                Event::Cancel => {
+                    finish(&paths, &ledger, 130, true, &mut stream).await?;
+                    return Ok(ExitStatus::from_raw(libc::SIGINT));
+                }
+                Event::Error { message } => bail!("{message}"),
+                // The coordinator has not recorded the return yet: it restarted, or this
+                // notice crossed the answer.
+                Event::Return { .. } | Event::Resume { .. } if ledger.sent_back > 0 => {
+                    send_returned(&mut stream, &request.budget).await;
+                }
+                _ => {}
             }
-            Event::Grant { budget } => {
-                request.budget = budget;
-                ledger.granted = Some(Instant::now());
-                break;
-            }
-            Event::Cancel => {
-                finish(&paths, &ledger, 130, true, &mut stream).await?;
-                return Ok(ExitStatus::from_raw(libc::SIGINT));
-            }
-            Event::Error { message } => bail!("{message}"),
-            _ => {}
         }
-    }
-    if !hooks_ran
-        && !run_hooks(
-            &config,
+        if !hooks_ran
+            && !run_hooks(
+                &config,
+                &paths,
+                &request,
+                &mut stream,
+                &mut frontend,
+                "running",
+            )
+            .await?
+        {
+            finish(&paths, &ledger, 130, true, &mut stream).await?;
+            return Ok(ExitStatus::from_raw(libc::SIGINT));
+        }
+        hooks_ran = true;
+        let run_directory = paths.root.join(format!("run-{id}"));
+        if invocation.run {
+            platform::private_directory(&run_directory)?;
+        }
+        let script = run_directory.join("execute");
+        if !generic {
+            ledger.events = match bazel::event_file(
+                &invocation,
+                &cwd,
+                std::env::var_os("HOME")
+                    .as_deref()
+                    .map(std::path::Path::new),
+            ) {
+                bazel::EventFile::Owned => summary::events_location(&paths, &id)
+                    .ok()
+                    .map(|path| (path, true)),
+                bazel::EventFile::Caller(path) => Some((path, false)),
+                bazel::EventFile::Unavailable => None,
+            };
+        }
+        let backend_args = if generic {
+            invocation.args.clone()
+        } else {
+            let arguments = bazel::arguments(
+                &invocation,
+                &request.budget,
+                &config,
+                invocation.run.then_some(script.as_path()),
+            );
+            match &ledger.events {
+                Some((path, true)) => bazel::with_event_file(arguments, path),
+                _ => arguments,
+            }
+        };
+        let measured = server
+            .as_ref()
+            .filter(|_| !generic && invocation.managed)
+            .map(|server| (server.clone(), Instant::now()));
+        let (mut child, mut permit, child_identity) =
+            owned_executor(&backend, backend_args, false, Some(&id)).await?;
+        let progress = (!generic).then(|| Progress {
+            events: ledger.events.as_ref().map(|(path, _)| path.clone()),
+            returnable: invocation.managed && !invocation.run && ledger.sent_back == 0,
+        });
+        if !authorize(
             &paths,
             &request,
             &mut stream,
-            &mut frontend,
+            &child_identity,
             "running",
+            progress.clone(),
         )
         .await?
-    {
-        finish(&paths, &ledger, 130, true, &mut stream).await?;
-        return Ok(ExitStatus::from_raw(libc::SIGINT));
-    }
-    let run_directory = paths.root.join(format!("run-{id}"));
-    if invocation.run {
-        platform::private_directory(&run_directory)?;
-    }
-    let script = run_directory.join("execute");
-    if !generic {
-        ledger.events = match bazel::event_file(
-            &invocation,
-            &cwd,
-            std::env::var_os("HOME")
-                .as_deref()
-                .map(std::path::Path::new),
-        ) {
-            bazel::EventFile::Owned => summary::events_location(&paths, &id)
-                .ok()
-                .map(|path| (path, true)),
-            bazel::EventFile::Caller(path) => Some((path, false)),
-            bazel::EventFile::Unavailable => None,
-        };
-    }
-    let backend_args = if generic {
-        invocation.args.clone()
-    } else {
-        let arguments = bazel::arguments(
-            &invocation,
-            &request.budget,
-            &config,
-            invocation.run.then_some(script.as_path()),
-        );
-        match &ledger.events {
-            Some((path, true)) => bazel::with_event_file(arguments, path),
-            _ => arguments,
+        {
+            drop(permit);
+            child.wait().await?;
+            finish(&paths, &ledger, 130, true, &mut stream).await?;
+            return Ok(ExitStatus::from_raw(libc::SIGINT));
         }
-    };
-    let measured = server
-        .as_ref()
-        .filter(|_| !generic && invocation.managed)
-        .map(|server| (server.clone(), Instant::now()));
-    let (mut child, mut permit, child_identity) =
-        owned_executor(&backend, backend_args, false, Some(&id)).await?;
-    let progress = (!generic).then(|| Progress {
-        events: ledger.events.as_ref().map(|(path, _)| path.clone()),
-    });
-    if !authorize(
-        &paths,
-        &request,
-        &mut stream,
-        &child_identity,
-        "running",
-        progress.clone(),
-    )
-    .await?
-    {
+        let terminal = platform::Terminal::handoff(child_identity.pid)?;
+        permit.write_all(b"G").await?;
         drop(permit);
-        child.wait().await?;
-        finish(&paths, &ledger, 130, true, &mut stream).await?;
-        return Ok(ExitStatus::from_raw(libc::SIGINT));
-    }
-    let terminal = platform::Terminal::handoff(child_identity.pid)?;
-    permit.write_all(b"G").await?;
-    drop(permit);
-    let mut peak_memory_mib = 0;
-    let mut memory_samples = tokio::time::interval(MEMORY_SAMPLE_INTERVAL);
-    let mut cancelled = false;
-    let mut cancellation_signal = libc::SIGINT;
-    let mut cancellation_deadline = None;
-    let status = loop {
-        tokio::select! {
+        let mut peak_memory_mib = 0;
+        let mut memory_samples = tokio::time::interval(MEMORY_SAMPLE_INTERVAL);
+        let mut cancelled = false;
+        let mut returning = false;
+        let mut cancellation_signal = libc::SIGINT;
+        let mut cancellation_deadline = None;
+        let status = loop {
+            tokio::select! {
             result=child.wait()=>break result?,
             _=memory_samples.tick(),if measured.is_some()=>{
-                if let Some((server,_))=&measured {peak_memory_mib=peak_memory_mib.max(platform::process_memory(&[platform::current_server(server)]));}
+            if let Some((server,_))=&measured {peak_memory_mib=peak_memory_mib.max(platform::process_memory(&[platform::current_server(server)]));}
             },
             _=child_changes.recv()=>{if platform::stopped(child_identity.pid)&& let Some(terminal)=&terminal {terminal.suspend_caller();}},
             _=continuation.recv()=>{if let Some(terminal)=&terminal {if terminal.caller_foreground() {terminal.foreground(child_identity.pid);}let _=platform::signal_group(child_identity.pid,libc::SIGCONT);}},
             event=protocol::receive::<_,Event>(&mut stream)=> {
-                match event {
-                    Ok(Event::Cancel)=>{cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
-                    Ok(Event::Stalled {stall})=>if ledger.stall.is_none() {ledger.stall=Some(stall);cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
-                    Err(_)=>{
-                        if let Ok(mut new)=registration(&paths,&request).await {
-                            let _=protocol::send(&mut new,&Message::Running {child:child_identity.clone(),progress:progress.clone()}).await;
-                            stream=new;
-                        }else {sleep(Duration::from_millis(100)).await;}
-                    },
-                    _=>{},
-                }
+            match event {
+            Ok(Event::Cancel)=>{cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
+            Ok(Event::Stalled {stall})=>if ledger.stall.is_none() {ledger.stall=Some(stall);cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
+            Ok(Event::Return {..})=>if !returning && ledger.sent_back==0 {returning=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
+            Err(_)=>{
+            if let Ok(mut new)=registration(&paths,&request).await {
+            let _=protocol::send(&mut new,&Message::Running {child:child_identity.clone(),progress:progress.clone()}).await;
+            stream=new;
+            }else {sleep(Duration::from_millis(100)).await;}
+            },
+            _=>{},
+            }
             }
             _=frontend.read(&mut eof),if !cancelled=>{cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
             _=interrupt.recv()=>{cancelled=true;let _=platform::signal_group(child_identity.pid,libc::SIGINT);},
             _=terminate.recv()=>{cancelled=true;cancellation_signal=libc::SIGTERM;let _=platform::signal_group(child_identity.pid,libc::SIGTERM);},
             _=hangup.recv()=>{cancelled=true;cancellation_signal=libc::SIGHUP;let _=platform::signal_group(child_identity.pid,libc::SIGHUP);},
-            _=sleep(Duration::from_millis(100)),if cancelled=>{
-                let deadline=cancellation_deadline.get_or_insert_with(||tokio::time::Instant::now()+Duration::from_secs(10));
-                if tokio::time::Instant::now()>=*deadline {let _=platform::signal_group(child_identity.pid,libc::SIGKILL);}
+            _=sleep(Duration::from_millis(100)),if cancelled || returning=>{
+            let deadline=cancellation_deadline.get_or_insert_with(||tokio::time::Instant::now()+Duration::from_secs(10));
+            if tokio::time::Instant::now()>=*deadline {let _=platform::signal_group(child_identity.pid,libc::SIGKILL);}
             }
-        }
-    };
-    drop(terminal);
-    if !cancelled
-        && !ledger.fast_lane
-        && status.signal().is_none()
-        && peak_memory_mib > 0
-        && let Err(error) = estimate::record(&paths.root, &estimate_key, peak_memory_mib)
-    {
-        report!("bazelqueue: estimate not saved: {error:#}");
-    }
-    if !cancelled
-        && status.signal().is_none()
-        && let Some((_, started)) = &measured
-        && let Err(error) =
-            estimate::record_wall(&paths.root, &estimate_key, started.elapsed().as_secs_f64())
-    {
-        report!("bazelqueue: estimate not saved: {error:#}");
-    }
-    let stopped = if generic || (status.signal().is_none() && !cancelled) {
-        true
-    } else {
-        let outcome = async {
-            for server in platform::bazel_servers(&request.workspace)? {
-                if !crate::native_server::idle(&server).await? {
-                    return Ok::<_, anyhow::Error>(false);
-                }
             }
-            Ok(true)
         };
-        timeout(Duration::from_secs(4), outcome)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false)
-    };
-    if invocation.run && status.success() && !cancelled {
-        let (mut target, mut permit, target_identity) =
-            owned_executor(&script, Vec::new(), false, None).await?;
-        if !authorize(
-            &paths,
-            &request,
-            &mut stream,
-            &target_identity,
-            "run_phase",
-            None,
-        )
-        .await?
-        {
-            drop(permit);
-            target.wait().await?;
-            finish(&paths, &ledger, 130, true, &mut stream).await?;
-            return Ok(ExitStatus::from_raw(libc::SIGINT));
+        drop(terminal);
+        // A build that ended well before the interrupt reached it is done. Any other code may
+        // come from the interrupt, and a real failure comes up again when the build does.
+        if returning && !cancelled && !status.success() {
+            let stopped = async {
+                while !servers_idle(&request.workspace).await {
+                    sleep(Duration::from_millis(250)).await;
+                }
+            };
+            tokio::pin!(stopped);
+            let ended = loop {
+                tokio::select! {
+                _ = &mut stopped => break None,
+                event = protocol::receive::<_, Event>(&mut stream) => match event {
+                Ok(Event::Cancel) => break Some((130, libc::SIGINT)),
+                Ok(Event::Stalled { stall }) => {
+                ledger.stall = Some(stall);
+                break Some((stall::EXIT_CODE, stall::EXIT_CODE << 8));
+                }
+                Err(_) => match registration(&paths, &request).await {
+                Ok(new) => stream = new,
+                Err(_) => sleep(Duration::from_millis(100)).await,
+                },
+                _ => {}
+                },
+                _ = frontend.read(&mut eof) => break Some((130, libc::SIGINT)),
+                _ = interrupt.recv() => break Some((130, libc::SIGINT)),
+                _ = terminate.recv() => break Some((143, libc::SIGTERM)),
+                _ = hangup.recv() => break Some((129, libc::SIGHUP)),
+                }
+            };
+            if let Some((code, status)) = ended {
+                finish(&paths, &ledger, code, false, &mut stream).await?;
+                return Ok(ExitStatus::from_raw(status));
+            }
+            empty_event_files(
+                &bazel::caller_event_files(
+                    &invocation,
+                    &cwd,
+                    std::env::var_os("HOME")
+                        .as_deref()
+                        .map(std::path::Path::new),
+                ),
+                ledger.registered_at,
+            );
+            ledger.send_back(Instant::now());
+            notices.sent_back();
+            request.budget = requested;
+            if peak_memory_mib > 0 {
+                request.budget.estimate = Some(Estimate {
+                    cpu: request.budget.cpu,
+                    memory_mib: peak_memory_mib,
+                    measured_memory: true,
+                });
+            }
+            send_returned(&mut stream, &request.budget).await;
+            continue 'queued;
         }
-        let terminal = platform::Terminal::handoff(target_identity.pid)?;
-        permit.write_all(b"G").await?;
-        drop(permit);
-        let target_status = loop {
-            tokio::select! {
+        if !cancelled
+            && !ledger.fast_lane
+            && status.signal().is_none()
+            && peak_memory_mib > 0
+            && let Err(error) = estimate::record(&paths.root, &estimate_key, peak_memory_mib)
+        {
+            report!("bazelqueue: estimate not saved: {error:#}");
+        }
+        if !cancelled
+            && status.signal().is_none()
+            && let Some((_, started)) = &measured
+            && let Err(error) =
+                estimate::record_wall(&paths.root, &estimate_key, started.elapsed().as_secs_f64())
+        {
+            report!("bazelqueue: estimate not saved: {error:#}");
+        }
+        let stopped = if generic || (status.signal().is_none() && !cancelled) {
+            true
+        } else {
+            servers_idle(&request.workspace).await
+        };
+        if invocation.run && status.success() && !cancelled {
+            let (mut target, mut permit, target_identity) =
+                owned_executor(&script, Vec::new(), false, None).await?;
+            if !authorize(
+                &paths,
+                &request,
+                &mut stream,
+                &target_identity,
+                "run_phase",
+                None,
+            )
+            .await?
+            {
+                drop(permit);
+                target.wait().await?;
+                finish(&paths, &ledger, 130, true, &mut stream).await?;
+                return Ok(ExitStatus::from_raw(libc::SIGINT));
+            }
+            let terminal = platform::Terminal::handoff(target_identity.pid)?;
+            permit.write_all(b"G").await?;
+            drop(permit);
+            let target_status = loop {
+                tokio::select! {
                 result=target.wait()=>break result?,
-            _=child_changes.recv()=>{if platform::stopped(target_identity.pid)&& let Some(terminal)=&terminal {terminal.suspend_caller();}},
-            _=continuation.recv()=>{if let Some(terminal)=&terminal {if terminal.caller_foreground() {terminal.foreground(target_identity.pid);}let _=platform::signal_group(target_identity.pid,libc::SIGCONT);}},
+                _=child_changes.recv()=>{if platform::stopped(target_identity.pid)&& let Some(terminal)=&terminal {terminal.suspend_caller();}},
+                _=continuation.recv()=>{if let Some(terminal)=&terminal {if terminal.caller_foreground() {terminal.foreground(target_identity.pid);}let _=platform::signal_group(target_identity.pid,libc::SIGCONT);}},
                 _=frontend.read(&mut eof)=>{let _=platform::signal_group(target_identity.pid,libc::SIGINT);},
                 _=terminate.recv()=>{let _=platform::signal_group(target_identity.pid,libc::SIGTERM);},
                 _=interrupt.recv()=>{let _=platform::signal_group(target_identity.pid,libc::SIGINT);},
@@ -845,37 +976,50 @@ pub async fn guardian(backend: PathBuf, args: Vec<OsString>, generic: bool) -> R
                 Ok(Event::Cancel)=>{let _=platform::signal_group(target_identity.pid,libc::SIGINT);},
                 Err(_)=>{if let Ok(mut new)=registration(&paths,&request).await {let _=protocol::send(&mut new,&Message::RunPhase {child:target_identity.clone()}).await;stream=new;}else{sleep(Duration::from_millis(100)).await;}},
                 _=>{},
-            },
-            }
+                },
+                }
+            };
+            drop(terminal);
+            let _ = fs::remove_dir_all(run_directory);
+            finish(
+                &paths,
+                &ledger,
+                target_status
+                    .code()
+                    .unwrap_or(128 + target_status.signal().unwrap_or(1)),
+                stopped,
+                &mut stream,
+            )
+            .await?;
+            return Ok(target_status);
+        }
+        let code = if ledger.stall.is_some() {
+            stall::EXIT_CODE
+        } else {
+            status.code().unwrap_or(128 + status.signal().unwrap_or(1))
         };
-        drop(terminal);
+        finish(&paths, &ledger, code, stopped, &mut stream).await?;
         let _ = fs::remove_dir_all(run_directory);
-        finish(
-            &paths,
-            &ledger,
-            target_status
-                .code()
-                .unwrap_or(128 + target_status.signal().unwrap_or(1)),
-            stopped,
-            &mut stream,
-        )
-        .await?;
-        return Ok(target_status);
+        return Ok(if ledger.stall.is_some() {
+            ExitStatus::from_raw(stall::EXIT_CODE << 8)
+        } else if cancelled {
+            ExitStatus::from_raw(cancellation_signal)
+        } else {
+            status
+        });
     }
-    let code = if ledger.stall.is_some() {
-        stall::EXIT_CODE
-    } else {
-        status.code().unwrap_or(128 + status.signal().unwrap_or(1))
-    };
-    finish(&paths, &ledger, code, stopped, &mut stream).await?;
-    let _ = fs::remove_dir_all(run_directory);
-    if ledger.stall.is_some() {
-        Ok(ExitStatus::from_raw(stall::EXIT_CODE << 8))
-    } else if cancelled {
-        Ok(ExitStatus::from_raw(cancellation_signal))
-    } else {
-        Ok(status)
-    }
+}
+
+/// A message lost with its connection is sent again when the coordinator, once reconnected,
+/// still takes the request for running.
+async fn send_returned(stream: &mut protocol::Framed<UnixStream>, budget: &Budget) {
+    let _ = protocol::send(
+        stream,
+        &Message::Returned {
+            budget: budget.clone(),
+        },
+    )
+    .await;
 }
 
 /// Blocks until a request ends and returns its summary. Without an id it follows
@@ -1003,16 +1147,16 @@ async fn hook_lock(
             }
         }
         tokio::select! {
-            _=sleep(Duration::from_millis(25))=>{},
-            _=frontend.read(&mut eof)=>return Ok(None),
-            _=interrupt.recv()=>return Ok(None),
-            _=terminate.recv()=>return Ok(None),
-            _=hangup.recv()=>return Ok(None),
-            event=protocol::receive::<_,Event>(stream)=>match event {
-                Ok(Event::Cancel)=>return Ok(None),
-                Err(_)=>*stream=registration(paths, request).await?,
-                _=>{},
-            },
+        _=sleep(Duration::from_millis(25))=>{},
+        _=frontend.read(&mut eof)=>return Ok(None),
+        _=interrupt.recv()=>return Ok(None),
+        _=terminate.recv()=>return Ok(None),
+        _=hangup.recv()=>return Ok(None),
+        event=protocol::receive::<_,Event>(stream)=>match event {
+        Ok(Event::Cancel)=>return Ok(None),
+        Err(_)=>*stream=registration(paths, request).await?,
+        _=>{},
+        },
         }
     }
 }
@@ -1053,17 +1197,17 @@ async fn run_hooks(
         let mut deadline = None;
         let status = loop {
             tokio::select! {
-                result=child.wait()=>break result?,
-                _=frontend.read(&mut eof), if !cancelled=>cancelled=true,
-                _=interrupt.recv()=>cancelled=true,
-                _=terminate.recv()=>cancelled=true,
-                _=hangup.recv()=>cancelled=true,
-                event=protocol::receive::<_,Event>(stream)=>match event {
-                    Ok(Event::Cancel)=>cancelled=true,
-                    Err(_)=>{*stream=registration(paths, request).await?; let message=if state=="preparing" {Message::Preparing {child:identity.clone()}} else {Message::Running {child:identity.clone(),progress:None}}; protocol::send(stream,&message).await?;},
-                    _=>{},
-                },
-                _=sleep(Duration::from_millis(100)), if cancelled=>{},
+            result=child.wait()=>break result?,
+            _=frontend.read(&mut eof), if !cancelled=>cancelled=true,
+            _=interrupt.recv()=>cancelled=true,
+            _=terminate.recv()=>cancelled=true,
+            _=hangup.recv()=>cancelled=true,
+            event=protocol::receive::<_,Event>(stream)=>match event {
+            Ok(Event::Cancel)=>cancelled=true,
+            Err(_)=>{*stream=registration(paths, request).await?; let message=if state=="preparing" {Message::Preparing {child:identity.clone()}} else {Message::Running {child:identity.clone(),progress:None}}; protocol::send(stream,&message).await?;},
+            _=>{},
+            },
+            _=sleep(Duration::from_millis(100)), if cancelled=>{},
             }
             if cancelled {
                 let until = deadline
@@ -1160,7 +1304,10 @@ mod tests {
             id: "1-1".into(),
             command: "test".into(),
             workspace: "/w".into(),
-            registered: Instant::now(),
+            waiting_since: Instant::now(),
+            waited: Duration::ZERO,
+            sent_back: 0,
+            discarded: Duration::ZERO,
             registered_at: SystemTime::now(),
             targets: vec!["//app:tests".into()],
             flags: vec!["--config ci".into()],
@@ -1280,7 +1427,7 @@ mod tests {
         .unwrap();
         assert!(
             matches!(protocol::receive::<_,Message>(&mut receiver).await.unwrap(),
-            Message::Finish {code:36,stopped:true,reason:Some(reason)} if reason=="disk full writing completion receipt")
+Message::Finish {code:36,stopped:true,reason:Some(reason)} if reason=="disk full writing completion receipt")
         );
     }
 

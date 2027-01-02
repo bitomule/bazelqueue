@@ -12,8 +12,8 @@ checks do not wait behind local CPU limits.
 illustrate sharing finite tokens. Take that principle, without introducing
 another build system or jobserver protocol.
 [GNU Parallel](https://www.gnu.org/software/parallel/man.html) checks free memory
-before starting work. Take the check, reject its suspension and kill/requeue
-behavior: executing Bazel transactions retain reservations and foreground semantics.
+before starting work. Take the check and reject its suspension. Its kill and requeue is used
+only as an [emergency brake](#sending-a-build-back-2-january-2027), with the foreground call kept.
 [Buildkite queues](https://buildkite.com/docs/agent/queues) route work to agents;
 its [capacity limits](https://buildkite.com/docs/platform/limits) sum machine CPU
 shapes. Take measured memory, not one fixed agent slot per local build.
@@ -462,4 +462,62 @@ the median (1.65 to 2.03 from 5 to 95 %), which the limit of 2 fits.
 
 Not proven yet: how memory behaves when several builds each run a full machine of actions.
 A build may plan `action_memory_mib` of actions whatever it needed to start, and it can
-grow after the others were admitted. Admission then stops, but nothing here takes memory back.
+grow after the others were admitted. Admission then stops, and if the Mac still
+runs out, the [newest build goes back to the queue](#sending-a-build-back-2-january-2027).
+
+## Sending a build back, 2 January 2027
+
+Same host. Admission cannot stop a build from growing after it starts, so the Mac can still
+run out of memory. What XNU does then, with N and C as
+[above](#memory-macos-can-compress-1-january-2027)
+([vm_compressor.c](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_compressor.c),
+[kern_memorystatus.c](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_memorystatus.c),
+[kern_proc.c](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_proc.c)):
+
+| macOS | When |
+|---|---|
+| Enters critical pressure | N < 0.34 (N + C) |
+| Leaves critical pressure, and stops writing to swap | N > 0.40 (N + C) |
+| Gives swap writes full disk priority | N < 0.29 (N + C) |
+| Slows down a process that holds over a quarter of the compressed pages | N < 0.18 (N + C) |
+| Kills the process that holds over half of the compressed pages, or shows "Your system has run out of application memory" | Swap files are almost full and the next one cannot be created, or the compressor has no room |
+
+The second row is the signal. At critical pressure macOS is always writing to swap, and it
+stops both at the same level. So the time spent there is the time during which swapping has
+not kept up, whatever the disk speed, and no second signal is needed.
+
+| Candidate | On the recorded readings |
+|---|---|
+| One critical reading, or a burst of swap-out | Would have stopped a build in the one event measured, 1596 MiB in 7 seconds, which passed by itself |
+| Warning pressure | 102 of 736 readings, up to 86 seconds in a row, with builds ending normally |
+| Ten critical seconds of the last fifteen | Nothing in either recording |
+
+In that event one reading was critical and its neighbours, two seconds away on each side, were
+not: less than 4.2 seconds. Ten seconds is over twice that. At the highest rate measured there,
+1075 MiB in 2 seconds, ten seconds write about 5 GiB of swap, which fits in the free disk
+that admission asks for. The window of fifteen seconds keeps a moment under the level from
+hiding a shortage. Two swap files of 1 GiB is the floor for the swap volume.
+
+The two recordings, through the real rule with each reading held until the next one
+(`cargo test --test replay replay_memory -- --ignored --nocapture`, with
+`BAZELQUEUE_REPLAY_MEMORY` naming a file of readings):
+
+| Recording | Readings | Critical | Builds stopped |
+|---|---|---|---|
+| 1 January, every 2 s, 25 minutes | 736 | 1 | 0 |
+| 2 January, every 10 s, 25 minutes, load up to 102 | 147 | 0 | 0 |
+
+In the second one a new process started in 60 ms at worst and a 10 ms sleep ended at most 5.6 ms
+late, so the Mac responded well throughout.
+
+Neither recording contains a collapse. That ten seconds come early enough is a conclusion from
+XNU's order of events and the measured swap rate, not something observed.
+
+The memory the stopped build frees would be enough for the slot any build starts with, so it
+would begin again at once and push out the older one. That is why it waits for all it had.
+
+Pausing the build (`SIGSTOP`) instead of stopping it was rejected. A paused process keeps
+its memory: macOS can only compress it or write it to swap, which is what it is already failing
+to do. And test timeouts count wall time. On Bazel 8.4.2 a test that sleeps 4 seconds passes with
+`--test_timeout=6`; with its Bazel server and everything below it paused for 8 seconds, it ends in
+`TIMEOUT` as soon as it resumes, and the build fails with exit code 3.

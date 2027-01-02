@@ -65,7 +65,8 @@ impl Capacity {
 /// Gives every queued build what it needs to start: what it is known to peak at, and never
 /// more than a slot, which is also what an unknown one gets. Nothing stops a build from
 /// growing past it; what it then takes is out of the free memory the next one is judged by.
-/// A grant is immutable, so running work keeps its own.
+/// A grant is immutable, so running work keeps its own. A build sent back because memory ran
+/// out needs all it had: a slot would fit in what its own stop freed.
 pub fn size_queued(jobs: &mut [Job], config: &Config, lane_peak: impl Fn(&str) -> Option<u64>) {
     let slot = config.memory_slot();
     let server = config.fast_budget().memory_mib;
@@ -81,7 +82,11 @@ pub fn size_queued(jobs: &mut [Job], config: &Config, lane_peak: impl Fn(&str) -
                 .map(|peak| peak.max(server)),
         };
         job.request.budget.cpu = config.cpu_capacity;
-        job.request.budget.memory_mib = peak.map_or(slot, |peak| peak.min(slot));
+        job.request.budget.memory_mib = match peak {
+            Some(peak) if !job.sent_back.is_never() => peak,
+            Some(peak) => peak.min(slot),
+            None => slot,
+        };
     }
 }
 
@@ -284,6 +289,7 @@ pub fn waiting(
 mod tests {
     use super::*;
     use crate::{
+        brake::{Cause, SentBack, Shortage},
         platform::Identity,
         protocol::{Budget, Estimate, Priority, Request},
     };
@@ -331,6 +337,7 @@ mod tests {
             passed: 0,
             progress: None,
             stall: None,
+            sent_back: Default::default(),
             queued_at_ms: None,
             started_at_ms: None,
             wait: None,
@@ -367,6 +374,41 @@ mod tests {
     }
     fn why(job: &Job, jobs: &[Job], capacity: &Capacity) -> String {
         waiting(job, jobs, capacity, None).1
+    }
+    #[test]
+    fn a_build_sent_back_waits_first_in_line_for_all_the_memory_it_had() {
+        let mut returned = measured(job(2, "returned", SLOT, "queued"), 6000, true);
+        returned.sent_back = SentBack::Done(Shortage {
+            cause: Cause::Memory,
+            lasted_ms: 10_000,
+            swapped_out_mib: 0,
+            swap_used_mib: None,
+            swap_disk_free_mib: None,
+        });
+        let mut jobs = vec![
+            job(1, "older", SLOT, "running"),
+            returned,
+            job(3, "later", SLOT, "queued"),
+        ];
+        size_queued(&mut jobs, &config(), |_| None);
+        assert_eq!(jobs[1].request.budget.memory_mib, 6000);
+        let freed_by_its_stop = Capacity {
+            new_memory_mib: 5900,
+            ..plenty()
+        };
+        assert_eq!(queue_position(&jobs, &jobs[1]), 1);
+        assert_eq!(
+            started(grants(&jobs, &freed_by_its_stop)),
+            (vec![3], vec![2])
+        );
+        jobs[1].passed = MAX_PASSES;
+        assert_eq!(started(grants(&jobs, &freed_by_its_stop)), (vec![], vec![]));
+        assert_eq!(
+            why(&jobs[1], &jobs, &freed_by_its_stop),
+            "needs 6000 MiB of free memory to start"
+        );
+        jobs[0].state = "finished".into();
+        assert_eq!(eligible(&jobs, &freed_by_its_stop)[0], 2);
     }
     fn measured(mut job: Job, memory_mib: u64, own: bool) -> Job {
         job.request.budget.estimate = Some(Estimate {

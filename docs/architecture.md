@@ -199,6 +199,30 @@ swaps, and swap keeps growing after it has made room
 (`vm.compressor_swapper_reclaim_swapins`). Missing memory can reuse the last
 reading for five seconds, then holds admission.
 
+`brake::Brake` decides when running builds must give memory back. It is pure and takes
+the same samples as the monitor: the time between two consecutive critical readings at most
+five seconds apart counts as critical, and ten such seconds within the last fifteen, with
+the last reading still critical, are a shortage. Missing readings prove nothing.
+`brake::victim` picks the running managed build or test with the latest `started_at_ms`,
+if at least two hold build capacity and its guardian declared `Progress::returnable`; older
+guardians do not know `Event::Return` and are never chosen. It reads the samples, not the
+limits of admission: a limit holds new starts and never stops a running build.
+
+The coordinator stores `SentBack::Stopping` with the readings before telling the guardian,
+so a restarted coordinator repeats the request. The guardian interrupts its client as a
+cancel does, waits until no Bazel server of the workspace runs a command, empties the
+caller's event files and answers `Message::Returned`. Only that answer moves the job from
+`running` to `queued` and releases its reservation; no time limit does. The job keeps its
+sequence and priority, and its budget now carries the footprint measured in the stopped run,
+which `scheduler::size_queued` does not cut to a slot. `SentBack::Done` keeps it from being
+chosen again. An answer lost with its connection is sent again when the coordinator still reports the request as running,
+and a repeated one changes nothing. A cancel or a dead caller while Bazel stops ends the
+request as in any run; if the guardian dies, the job is quarantined like any other. The brake
+forgets its readings when it stops a build and until that build has stopped, so a second one
+needs ten new critical seconds. A build that ends with success before the interrupt reaches
+it is simply finished; any other exit code goes back, because it can come from the
+interrupt.
+
 The free-memory margin is max(memory_safety_mib, 5% RAM), initially 1024 MiB.
 Fresh admission headroom subtracts growth promised to active work:
 sum(max(reserved MiB - observed resident MiB, 0)). It then deducts every new grant.
@@ -233,6 +257,7 @@ restart gaps, sample gaps above five seconds and clock jumps are unknown. New
 snapshot fields have serde defaults for compatible protocol-v1 upgrades.
 An accepted UTC watermark is persisted so clock rewinds cannot count an interval
 twice. Rejected forward jumps do not advance that watermark or prune history.
+Each hour also counts the builds sent back to the queue in `sent_back`.
 Each observation carries how many queued jobs each `WaitKind` holds; an hour sums
 count times interval into `waited_ms`, so overlapping waits add up as job time.
 When LaneMemory sees a measured build end, the hour records its reservation and
